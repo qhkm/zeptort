@@ -94,7 +94,6 @@ impl Daemon {
 
     /// Run the daemon: spawn agents, start scheduler tick loop, start HTTP server.
     pub async fn run(self) -> Result<(), String> {
-        // Spawn configured agents
         self.spawn_agents().await?;
 
         let app_state = AppState {
@@ -108,35 +107,53 @@ impl Daemon {
                 .map(|auth| auth.bearer_token.clone()),
         };
 
-        // Scheduler tick loop in a background tokio task
         let tick_runtime = self.runtime.clone();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
         let tick_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+            let mut shutdown_rx = shutdown_rx;
             loop {
-                interval.tick().await;
-                let mut rt = tick_runtime.lock().await;
-                rt.tick();
+                tokio::select! {
+                    _ = interval.tick() => {
+                        let mut rt = tick_runtime.lock().await;
+                        rt.tick();
+                    }
+                    _ = &mut shutdown_rx => {
+                        // Drain: run a few final ticks to flush in-flight work.
+                        let mut rt = tick_runtime.lock().await;
+                        for _ in 0..10 {
+                            rt.tick();
+                        }
+                        tracing::info!("tick loop drained");
+                        break;
+                    }
+                }
             }
         });
 
-        // Build the Axum router
         let router = build_router(app_state);
         let bind_addr = self.config.daemon.bind.clone();
-
         info!(bind = %bind_addr, "starting HTTP server");
 
         let listener = tokio::net::TcpListener::bind(&bind_addr)
             .await
             .map_err(|e| format!("failed to bind {bind_addr}: {e}"))?;
 
-        // Serve with graceful shutdown on ctrl-c
         axum::serve(listener, router)
             .with_graceful_shutdown(shutdown_signal())
             .await
             .map_err(|e| format!("server error: {e}"))?;
 
-        info!("shutting down");
-        tick_handle.abort();
+        info!("HTTP server stopped, draining tick loop");
+        let _ = shutdown_tx.send(());
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tick_handle,
+        )
+        .await;
+
+        info!("shutdown complete");
         Ok(())
     }
 }
