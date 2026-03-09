@@ -1,6 +1,6 @@
 <div align="center">
 
-# zeptort
+# ZeptoRT
 
 **Durable turn-based process runtime for AI agents. Journaled effects, snapshot recovery, OTP-style supervision.**
 
