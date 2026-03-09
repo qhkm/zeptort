@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -32,6 +33,37 @@ fn aggregate_budget(
     Some((token_limit, cost_limit_microdollars))
 }
 
+/// Supervision state tracked per named agent.
+pub struct AgentSupervisionState {
+    pub config: crate::daemon::config::SupervisionConfig,
+    /// Unix-ms timestamps of each restart within the current window.
+    pub restart_timestamps: Vec<u64>,
+    /// Agent config used to rebuild the behavior on restart.
+    pub agent_cfg: crate::daemon::config::AgentConfig,
+}
+
+impl AgentSupervisionState {
+    fn new(
+        config: crate::daemon::config::SupervisionConfig,
+        agent_cfg: crate::daemon::config::AgentConfig,
+    ) -> Self {
+        Self { config, restart_timestamps: Vec::new(), agent_cfg }
+    }
+
+    fn recent_restarts(&self, now_ms: u64) -> u32 {
+        let cutoff = now_ms.saturating_sub(self.config.restart_window_ms);
+        self.restart_timestamps.iter().filter(|&&t| t >= cutoff).count() as u32
+    }
+
+    fn backoff_ms(&self, restart_count: u32) -> u64 {
+        match self.config.backoff.as_str() {
+            "exponential" => 100u64 * (1u64 << restart_count.min(10)),
+            "linear" => 1000u64 * (restart_count as u64 + 1),
+            _ => 0,
+        }
+    }
+}
+
 /// Top-level daemon that owns config, runtime, and approval store.
 ///
 /// Lifecycle:
@@ -41,6 +73,10 @@ pub struct Daemon {
     config: DaemonConfig,
     runtime: SharedRuntime,
     approval_store: ApprovalStore,
+    // Supervision state per named agent (agents with [supervision] block in config).
+    pub supervision_map: HashMap<String, AgentSupervisionState>,
+    // PID → agent name, for mapping process exits back to their config.
+    pid_to_name: HashMap<crate::pid::Pid, String>,
 }
 
 impl Daemon {
@@ -56,15 +92,27 @@ impl Daemon {
             rt = rt.with_budget_gate(token_limit, cost_limit_microdollars);
         }
 
+        let supervision_map = config
+            .agents
+            .iter()
+            .filter_map(|a| {
+                a.supervision.clone().map(|sup| {
+                    (a.name.clone(), AgentSupervisionState::new(sup, a.clone()))
+                })
+            })
+            .collect::<HashMap<_, _>>();
+
         Ok(Self {
             config,
             runtime: Arc::new(Mutex::new(rt)),
             approval_store,
+            supervision_map,
+            pid_to_name: HashMap::new(),
         })
     }
 
     /// Iterate configured agents, construct the right behavior, spawn, and register name.
-    async fn spawn_agents(&self) -> Result<(), String> {
+    async fn spawn_agents(&mut self) -> Result<(), String> {
         let mut rt = self.runtime.lock().await;
         for agent_cfg in &self.config.agents {
             if !agent_cfg.auto_start {
@@ -75,6 +123,7 @@ impl Daemon {
             let behavior = build_behavior(agent_cfg)?;
 
             let pid = rt.spawn(behavior);
+            self.pid_to_name.insert(pid, agent_cfg.name.clone());
             if let Err(e) = rt.engine_mut().register_name(agent_cfg.name.clone(), pid) {
                 warn!(
                   name = %agent_cfg.name,
@@ -93,7 +142,7 @@ impl Daemon {
     }
 
     /// Run the daemon: spawn agents, start scheduler tick loop, start HTTP server.
-    pub async fn run(self) -> Result<(), String> {
+    pub async fn run(mut self) -> Result<(), String> {
         self.spawn_agents().await?;
 
         let app_state = AppState {
@@ -110,21 +159,85 @@ impl Daemon {
         let tick_runtime = self.runtime.clone();
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
+        let mut supervision_map = std::mem::take(&mut self.supervision_map);
+        let mut pid_to_name = std::mem::take(&mut self.pid_to_name);
+
         let tick_handle = tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
             let mut shutdown_rx = shutdown_rx;
+            // Pending restarts: (agent_name, restart_at_ms)
+            let mut pending_restarts: Vec<(String, u64)> = Vec::new();
+
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+
                         let mut rt = tick_runtime.lock().await;
                         rt.tick();
+
+                        // Check for exited processes and schedule restarts.
+                        for (pid, reason) in rt.take_completed() {
+                            if let Some(name) = pid_to_name.remove(&pid) {
+                                if let Some(state) = supervision_map.get_mut(&name) {
+                                    let recent = state.recent_restarts(now_ms);
+                                    if recent < state.config.max_restarts {
+                                        let delay = state.backoff_ms(recent);
+                                        state.restart_timestamps.push(now_ms);
+                                        pending_restarts.push((name.clone(), now_ms + delay));
+                                        tracing::info!(
+                                            agent = %name,
+                                            reason = ?reason,
+                                            delay_ms = delay,
+                                            "agent exited, scheduling restart"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            agent = %name,
+                                            "agent exceeded max_restarts, will not restart"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fire pending restarts whose delay has elapsed.
+                        let mut still_pending = Vec::new();
+                        for (name, restart_at) in pending_restarts.drain(..) {
+                            if now_ms >= restart_at {
+                                if let Some(state) = supervision_map.get(&name) {
+                                    match build_behavior(&state.agent_cfg) {
+                                        Ok(behavior) => {
+                                            let pid = rt.spawn(behavior);
+                                            pid_to_name.insert(pid, name.clone());
+                                            let _ = rt.engine_mut().register_name(name.clone(), pid);
+                                            tracing::info!(
+                                                agent = %name,
+                                                pid = pid.raw(),
+                                                "restarted agent"
+                                            );
+                                        }
+                                        Err(e) => {
+                                            tracing::error!(
+                                                agent = %name,
+                                                error = %e,
+                                                "failed to rebuild behavior on restart"
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                still_pending.push((name, restart_at));
+                            }
+                        }
+                        pending_restarts = still_pending;
                     }
                     _ = &mut shutdown_rx => {
-                        // Drain: run a few final ticks to flush in-flight work.
                         let mut rt = tick_runtime.lock().await;
-                        for _ in 0..10 {
-                            rt.tick();
-                        }
+                        for _ in 0..10 { rt.tick(); }
                         tracing::info!("tick loop drained");
                         break;
                     }
@@ -209,7 +322,7 @@ auto_start = true
     #[tokio::test]
     async fn test_daemon_spawn_agents() {
         let cfg = minimal_config();
-        let daemon = Daemon::new(cfg).unwrap();
+        let mut daemon = Daemon::new(cfg).unwrap();
         daemon.spawn_agents().await.unwrap();
 
         let rt = daemon.runtime.lock().await;
@@ -277,10 +390,35 @@ auto_start = false
 "#,
         )
         .unwrap();
-        let daemon = Daemon::new(cfg).unwrap();
+        let mut daemon = Daemon::new(cfg).unwrap();
         daemon.spawn_agents().await.unwrap();
 
         let rt = daemon.runtime.lock().await;
         assert_eq!(rt.process_count(), 0);
+    }
+
+    #[test]
+    fn test_daemon_supervision_map_populated_from_config() {
+        let cfg = DaemonConfig::from_toml(r#"
+[daemon]
+bind = "127.0.0.1:0"
+db_path = ":memory:"
+
+[[agents]]
+name = "watched"
+type = "llm"
+model = "test-model"
+auto_start = true
+
+[agents.supervision]
+max_restarts = 3
+backoff = "exponential"
+restart_window_ms = 60000
+"#).unwrap();
+
+        let daemon = Daemon::new(cfg).unwrap();
+        let state = daemon.supervision_map.get("watched").unwrap();
+        assert_eq!(state.config.max_restarts, 3);
+        assert_eq!(state.config.backoff, "exponential");
     }
 }
