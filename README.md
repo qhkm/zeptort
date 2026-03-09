@@ -5,7 +5,7 @@
 **Durable turn-based process runtime for AI agents. Journaled effects, snapshot recovery, OTP-style supervision.**
 
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
-[![Tests](https://img.shields.io/badge/tests-471%20passing-brightgreen.svg)](#)
+[![Tests](https://img.shields.io/badge/tests-535%20passing-brightgreen.svg)](#)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 </div>
@@ -248,7 +248,7 @@ See [docs/GUIDE.md](docs/GUIDE.md) for the full walkthrough: supervision, durabi
 git clone https://github.com/qhkm/zeptort.git
 cd zeptort
 cargo build
-cargo test    # 471 tests
+cargo test    # 535 tests
 ```
 
 ---

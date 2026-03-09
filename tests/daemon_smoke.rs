@@ -1,9 +1,10 @@
 //! Daemon smoke tests: config parsing + HTTP endpoint integration tests.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 use zeptort::daemon::config::DaemonConfig;
@@ -15,6 +16,16 @@ fn setup_test_state() -> AppState {
     AppState {
         runtime: Arc::new(Mutex::new(SchedulerRuntime::new())),
         approval_store: ApprovalStore::new(),
+    }
+}
+
+fn setup_durable_test_state() -> AppState {
+    let approval_store = ApprovalStore::new();
+    AppState {
+        runtime: Arc::new(Mutex::new(SchedulerRuntime::with_durability_and_approval(
+            approval_store.clone(),
+        ))),
+        approval_store,
     }
 }
 
@@ -100,10 +111,7 @@ name = "bad-hook"
 type = "http_webhook"
 "#;
     let err = DaemonConfig::from_toml(toml).unwrap_err();
-    assert!(
-        err.contains("url"),
-        "expected 'url' in error, got: {err}"
-    );
+    assert!(err.contains("url"), "expected 'url' in error, got: {err}");
 }
 
 #[test]
@@ -116,6 +124,21 @@ bind = "127.0.0.1:9090"
     assert_eq!(config.daemon.db_path, "./zeptort.db");
     assert_eq!(config.daemon.log_level, "info");
     assert!(config.agents.is_empty());
+}
+
+#[test]
+fn test_config_rejects_pipeline_unknown_step() {
+    let toml = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[[agents]]
+name = "pipeline"
+type = "pipeline"
+steps = ["missing-agent"]
+"#;
+    let err = DaemonConfig::from_toml(toml).unwrap_err();
+    assert!(err.contains("missing-agent"));
 }
 
 // ===========================================================================
@@ -135,8 +158,7 @@ async fn test_health_endpoint() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["status"], "ok");
 }
 
@@ -153,8 +175,7 @@ async fn test_processes_empty() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert!(json.as_array().unwrap().is_empty());
 }
 
@@ -182,8 +203,7 @@ async fn test_spawn_and_list() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let spawn_json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let spawn_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(spawn_json["name"], "test-agent");
     let pid = spawn_json["pid"].as_u64().unwrap();
     assert!(pid > 0);
@@ -200,8 +220,7 @@ async fn test_spawn_and_list() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let procs = json.as_array().unwrap();
     assert_eq!(procs.len(), 1);
     assert_eq!(procs[0]["pid"], pid);
@@ -230,8 +249,7 @@ async fn test_spawn_and_kill() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let spawn_json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let spawn_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     let pid = spawn_json["pid"].as_u64().unwrap();
 
     // Kill the agent
@@ -246,7 +264,7 @@ async fn test_spawn_and_kill() {
 
     // Tick the runtime to process the deferred kill
     {
-        let mut rt = state.runtime.lock().unwrap();
+        let mut rt = state.runtime.lock().await;
         rt.tick();
     }
 
@@ -262,8 +280,7 @@ async fn test_spawn_and_kill() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(
         json["state"], "Done",
         "expected process state 'Done' after kill, got {:?}",
@@ -314,9 +331,166 @@ async fn test_metrics_endpoint() {
     let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
         .await
         .unwrap();
-    let json: serde_json::Value =
-        serde_json::from_slice(&body).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
     // All counters start at 0
     assert_eq!(json["processes_spawned"], 0);
     assert_eq!(json["effects_dispatched"], 0);
+}
+
+#[tokio::test]
+async fn test_approval_resolution_delivers_completion() {
+    let state = setup_durable_test_state();
+    {
+        let mut rt = state.runtime.lock().await;
+        let pid = rt.spawn(Box::new(TestApprovalAgent));
+        let env = zeptort::core::message::Envelope::text(pid, "approve");
+        rt.send(env);
+        rt.tick();
+    }
+
+    let mut approvals = Vec::new();
+    for _ in 0..20 {
+        approvals = state.approval_store.list();
+        if !approvals.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(approvals.len(), 1);
+    let approval_id = approvals[0].effect_id.raw();
+
+    let app = build_router(state.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/approvals/{approval_id}/resolve"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "action": "approve"
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    {
+        let mut rt = state.runtime.lock().await;
+        let mut completed = Vec::new();
+        for _ in 0..20 {
+            rt.tick();
+            completed = rt.take_completed();
+            if !completed.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(completed.len(), 1);
+    }
+}
+
+struct TestApprovalAgent;
+impl zeptort::core::behavior::StepBehavior for TestApprovalAgent {
+    fn init(&mut self, _checkpoint: Option<Vec<u8>>) -> zeptort::core::step_result::StepResult {
+        zeptort::core::step_result::StepResult::Continue
+    }
+
+    fn handle(
+        &mut self,
+        msg: zeptort::core::message::Envelope,
+        _ctx: &mut zeptort::core::turn_context::TurnContext,
+    ) -> zeptort::core::step_result::StepResult {
+        match msg.payload {
+            zeptort::core::message::EnvelopePayload::User(_) => {
+                zeptort::core::step_result::StepResult::Suspend(zeptort::core::effect::EffectRequest::new(
+                    zeptort::core::effect::EffectKind::HumanApproval,
+                    serde_json::json!({
+                        "description": "approve deploy"
+                    }),
+                ))
+            }
+            zeptort::core::message::EnvelopePayload::Effect(_) => {
+                zeptort::core::step_result::StepResult::Done(zeptort::error::Reason::Normal)
+            }
+            _ => zeptort::core::step_result::StepResult::Continue,
+        }
+    }
+
+    fn terminate(&mut self, _reason: &zeptort::error::Reason) {}
+}
+
+struct TestEchoAgent;
+impl zeptort::core::behavior::StepBehavior for TestEchoAgent {
+    fn init(&mut self, _checkpoint: Option<Vec<u8>>) -> zeptort::core::step_result::StepResult {
+        zeptort::core::step_result::StepResult::Continue
+    }
+
+    fn handle(
+        &mut self,
+        _msg: zeptort::core::message::Envelope,
+        _ctx: &mut zeptort::core::turn_context::TurnContext,
+    ) -> zeptort::core::step_result::StepResult {
+        zeptort::core::step_result::StepResult::Continue
+    }
+
+    fn terminate(&mut self, _reason: &zeptort::error::Reason) {}
+}
+
+#[tokio::test]
+async fn test_spawn_cron_agent() {
+    let state = setup_test_state();
+    let app = build_router(state.clone());
+    let spawn_body = serde_json::json!({
+        "name": "heartbeat",
+        "type": "cron",
+        "schedule": "*/5 * * * *",
+        "url": "https://example.com/health"
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/spawn")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&spawn_body).unwrap()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_spawn_pipeline_agent() {
+    let state = setup_test_state();
+    {
+        let mut rt = state.runtime.lock().await;
+        let first = rt.spawn(Box::new(TestEchoAgent));
+        rt.engine_mut().register_name("first".into(), first).unwrap();
+        let second = rt.spawn(Box::new(TestEchoAgent));
+        rt.engine_mut().register_name("second".into(), second).unwrap();
+    }
+
+    let app = build_router(state.clone());
+    let spawn_body = serde_json::json!({
+        "name": "pipeline",
+        "type": "pipeline",
+        "steps": ["first", "second"]
+    });
+    let req = Request::builder()
+        .method("POST")
+        .uri("/spawn")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&spawn_body).unwrap()))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_kill_missing_process_returns_not_found() {
+    let app = build_router(setup_test_state());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/kill/99999")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

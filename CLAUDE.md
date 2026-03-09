@@ -12,7 +12,7 @@ This is the same pattern as Temporal (deterministic shell + nondeterministic eff
 
 ```bash
 cargo build          # build
-cargo test           # all 471 tests (446 unit + 25 integration)
+cargo test           # all 535 tests (493 unit + 42 integration)
 cargo test --lib     # unit tests only
 cargo test --tests   # integration tests only
 ```
@@ -27,6 +27,7 @@ src/
 ├── kernel/         # Engine: Scheduler, Runtime, Reactor, Recovery, TurnExecutor, Metrics
 ├── durability/     # Persistence: Journal, Snapshot, Idempotency, TimerStore, WAL
 ├── control/        # Gating: Budget, Admission, ProviderGate
+├── daemon/         # Binary: Config, Behaviors (LLM, Webhook, Cron, Pipeline), HTTP Server, Daemon
 ├── behavior.rs     # Legacy async Behavior trait (v1, kept for compatibility)
 ├── error.rs        # Reason, Action enums
 ├── link.rs         # LinkTable (bidirectional links + monitors)

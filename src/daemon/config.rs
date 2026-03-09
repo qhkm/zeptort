@@ -78,9 +78,15 @@ pub struct SupervisionConfig {
     pub restart_window_ms: u64,
 }
 
-fn default_max_restarts() -> u32 { 3 }
-fn default_backoff() -> String { "exponential".into() }
-fn default_restart_window_ms() -> u64 { 60_000 }
+fn default_max_restarts() -> u32 {
+    3
+}
+fn default_backoff() -> String {
+    "exponential".into()
+}
+fn default_restart_window_ms() -> u64 {
+    60_000
+}
 
 impl AgentConfig {
     /// Validate agent config based on type.
@@ -93,17 +99,26 @@ impl AgentConfig {
             }
             AgentType::HttpWebhook => {
                 if self.url.is_none() {
-                    return Err(format!("agent '{}': http_webhook type requires 'url'", self.name));
+                    return Err(format!(
+                        "agent '{}': http_webhook type requires 'url'",
+                        self.name
+                    ));
                 }
             }
             AgentType::Cron => {
                 if self.schedule.is_none() {
-                    return Err(format!("agent '{}': cron type requires 'schedule'", self.name));
+                    return Err(format!(
+                        "agent '{}': cron type requires 'schedule'",
+                        self.name
+                    ));
                 }
             }
             AgentType::Pipeline => {
                 if self.steps.is_none() || self.steps.as_ref().map_or(true, |s| s.is_empty()) {
-                    return Err(format!("agent '{}': pipeline type requires 'steps'", self.name));
+                    return Err(format!(
+                        "agent '{}': pipeline type requires 'steps'",
+                        self.name
+                    ));
                 }
             }
         }
@@ -121,12 +136,27 @@ impl DaemonConfig {
             }
             agent.validate()?;
         }
+        for agent in &self.agents {
+            if agent.agent_type == AgentType::Pipeline {
+                if let Some(steps) = &agent.steps {
+                    for step in steps {
+                        if !names.contains(step) {
+                            return Err(format!(
+                                "agent '{}': pipeline step '{}' is not defined",
+                                agent.name, step
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
     /// Load and validate from a TOML string.
     pub fn from_toml(s: &str) -> Result<Self, String> {
-        let config: DaemonConfig = toml::from_str(s).map_err(|e| format!("TOML parse error: {e}"))?;
+        let config: DaemonConfig =
+            toml::from_str(s).map_err(|e| format!("TOML parse error: {e}"))?;
         config.validate()?;
         Ok(config)
     }
@@ -243,7 +273,10 @@ steps = ["researcher", "notifier"]
         let config: DaemonConfig = toml::from_str(toml_str).unwrap();
         let agent = &config.agents[0];
         assert_eq!(agent.agent_type, AgentType::Pipeline);
-        assert_eq!(agent.steps.as_ref().unwrap(), &vec!["researcher".to_string(), "notifier".to_string()]);
+        assert_eq!(
+            agent.steps.as_ref().unwrap(),
+            &vec!["researcher".to_string(), "notifier".to_string()]
+        );
     }
 
     #[test]

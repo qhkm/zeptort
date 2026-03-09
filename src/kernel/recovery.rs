@@ -4,9 +4,7 @@ use crate::core::timer::TimerSpec;
 use crate::durability::journal::{Journal, JournalEntryType};
 use crate::durability::snapshot::SnapshotStore;
 use crate::durability::timer_store::TimerStore;
-use crate::kernel::process_table::{
-  ProcessEntry, ProcessRuntimeState,
-};
+use crate::kernel::process_table::ProcessEntry;
 use crate::pid::Pid;
 
 /// Coordinates process recovery from durable storage.
@@ -261,6 +259,7 @@ mod tests {
   };
   use crate::durability::snapshot::{Snapshot, SnapshotStore};
   use crate::error::Reason;
+  use crate::kernel::process_table::ProcessRuntimeState;
 
   struct Restorable {
     state: String,

@@ -1,6 +1,6 @@
 use crate::core::behavior::{BehaviorMeta, StepBehavior};
 use crate::core::effect::{
-  EffectKind, EffectRequest, EffectResult, EffectStatus,
+  EffectKind, EffectRequest, EffectStatus,
 };
 use crate::core::message::{Envelope, EnvelopePayload};
 use crate::core::step_result::StepResult;
@@ -149,6 +149,7 @@ impl StepBehavior for CronAgent {
     &mut self,
     checkpoint: Option<Vec<u8>>,
   ) -> StepResult {
+    let restored = checkpoint.is_some();
     if let Some(data) = checkpoint {
       if let Err(e) = self.restore(&data) {
         return StepResult::Fail(Reason::Custom(format!(
@@ -156,9 +157,12 @@ impl StepBehavior for CronAgent {
         )));
       }
     }
-    // Schedule the first timer tick.
-    self.phase = Phase::WaitingForTimer;
-    StepResult::Suspend(self.build_timer_effect())
+    if restored && self.phase == Phase::WaitingForAction {
+      StepResult::Continue
+    } else {
+      self.phase = Phase::WaitingForTimer;
+      StepResult::Suspend(self.build_timer_effect())
+    }
   }
 
   fn handle(
@@ -235,6 +239,16 @@ impl StepBehavior for CronAgent {
       self.execution_count = count;
     }
 
+    if let Some(phase) = value.get("phase").and_then(|v| v.as_str()) {
+      self.phase = match phase {
+        "WaitingForTimer" => Phase::WaitingForTimer,
+        "WaitingForAction" => Phase::WaitingForAction,
+        other => {
+          return Err(format!("unknown phase in snapshot: {other}"));
+        }
+      };
+    }
+
     Ok(())
   }
 
@@ -249,7 +263,7 @@ impl StepBehavior for CronAgent {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::core::effect::{EffectId, EffectKind};
+  use crate::core::effect::{EffectId, EffectKind, EffectResult};
   use crate::pid::Pid;
 
   fn make_llm_cron() -> CronAgent {
@@ -412,6 +426,7 @@ mod tests {
   fn test_cron_snapshot_restore() {
     let mut cron = make_llm_cron();
     cron.execution_count = 5;
+    cron.phase = Phase::WaitingForAction;
 
     let snapshot =
       cron.snapshot().expect("snapshot should succeed");
@@ -422,6 +437,19 @@ mod tests {
       .restore(&snapshot)
       .expect("restore should succeed");
     assert_eq!(cron2.execution_count, 5);
+    assert_eq!(cron2.phase, Phase::WaitingForAction);
+  }
+
+  #[test]
+  fn test_cron_init_restores_waiting_action_phase() {
+    let mut cron = make_llm_cron();
+    cron.phase = Phase::WaitingForAction;
+    let checkpoint = cron.snapshot().expect("snapshot should succeed");
+
+    let mut restored = make_llm_cron();
+    let result = restored.init(Some(checkpoint));
+    assert!(matches!(result, StepResult::Continue));
+    assert_eq!(restored.phase, Phase::WaitingForAction);
   }
 
   #[test]
