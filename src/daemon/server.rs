@@ -171,6 +171,12 @@ async fn send_message(
 }
 
 #[derive(Deserialize)]
+struct SpawnBudget {
+    token_limit: Option<u64>,
+    cost_limit_usd: Option<f64>,
+}
+
+#[derive(Deserialize)]
 struct SpawnBody {
     name: String,
     #[serde(rename = "type")]
@@ -185,6 +191,7 @@ struct SpawnBody {
     schedule: Option<String>,
     prompt: Option<String>,
     steps: Option<Vec<String>>,
+    budget: Option<SpawnBudget>,
 }
 
 async fn spawn_agent(
@@ -289,7 +296,10 @@ fn build_agent_config(body: &SpawnBody) -> Result<AgentConfig, (StatusCode, Json
         prompt: body.prompt.clone(),
         steps: body.steps.clone(),
         auto_start: true,
-        budget: None,
+        budget: body.budget.as_ref().map(|b| crate::daemon::config::BudgetConfig {
+            token_limit: b.token_limit,
+            cost_limit_usd: b.cost_limit_usd,
+        }),
         supervision: None,
     })
 }
@@ -491,6 +501,24 @@ mod tests {
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["code"], "bad_request");
         assert!(json["error"].as_str().unwrap().len() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_spawn_accepts_budget_field() {
+        let app = build_router(make_state());
+        let body = r#"{"name":"budgeted","type":"llm","model":"test","budget":{"token_limit":1000,"cost_limit_usd":0.5}}"#;
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spawn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 
     #[tokio::test]

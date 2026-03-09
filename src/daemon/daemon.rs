@@ -3,14 +3,30 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-use crate::daemon::behaviors::cron::CronAgent;
-use crate::daemon::behaviors::http_webhook::HttpWebhookAgent;
-use crate::daemon::behaviors::llm_agent::LlmAgent;
-use crate::daemon::behaviors::pipeline::PipelineAgent;
-use crate::daemon::config::{AgentType, DaemonConfig};
+use crate::daemon::config::DaemonConfig;
+use crate::daemon::factory::build_behavior;
 use crate::daemon::server::{build_router, AppState, SharedRuntime};
 use crate::kernel::approval_store::ApprovalStore;
 use crate::kernel::runtime::SchedulerRuntime;
+
+/// Aggregate the minimum budget across all agents that have budget configured.
+/// The BudgetGate is currently global; per-process isolation is a future kernel task.
+fn aggregate_budget(
+    agents: &[crate::daemon::config::AgentConfig],
+) -> Option<(Option<u64>, Option<u64>)> {
+    let budgets: Vec<_> = agents.iter().filter_map(|a| a.budget.as_ref()).collect();
+    if budgets.is_empty() {
+        return None;
+    }
+    let token_limit = budgets.iter().filter_map(|b| b.token_limit).min();
+    let cost_limit_microdollars = budgets
+        .iter()
+        .filter_map(|b| b.cost_limit_usd)
+        .map(|usd| (usd * 1_000_000.0) as u64)
+        .min()
+        .filter(|&v| v > 0);
+    Some((token_limit, cost_limit_microdollars))
+}
 
 /// Top-level daemon that owns config, runtime, and approval store.
 ///
@@ -27,10 +43,15 @@ impl Daemon {
     /// Build a new daemon from the parsed config.
     pub fn new(config: DaemonConfig) -> Result<Self, String> {
         let approval_store = ApprovalStore::new();
-        let rt = SchedulerRuntime::with_durability_at(
+        let mut rt = SchedulerRuntime::with_durability_at(
             &config.daemon.db_path,
             Some(approval_store.clone()),
         )?;
+
+        if let Some((token_limit, cost_limit_microdollars)) = aggregate_budget(&config.agents) {
+            rt = rt.with_budget_gate(token_limit, cost_limit_microdollars);
+        }
+
         Ok(Self {
             config,
             runtime: Arc::new(Mutex::new(rt)),
@@ -47,59 +68,7 @@ impl Daemon {
                 continue;
             }
 
-            let behavior: Box<dyn crate::core::behavior::StepBehavior> = match agent_cfg.agent_type
-            {
-                AgentType::Llm => Box::new(LlmAgent::new(
-                    agent_cfg.name.clone(),
-                    agent_cfg
-                        .provider
-                        .clone()
-                        .unwrap_or_else(|| "anthropic".into()),
-                    agent_cfg.model.clone().ok_or_else(|| {
-                        format!("agent '{}': llm type requires 'model'", agent_cfg.name)
-                    })?,
-                    agent_cfg.system_prompt.clone().unwrap_or_default(),
-                    agent_cfg.tools.clone().unwrap_or_default(),
-                )),
-                AgentType::HttpWebhook => {
-                    let url = agent_cfg.url.clone().ok_or_else(|| {
-                        format!(
-                            "agent '{}': http_webhook type requires 'url'",
-                            agent_cfg.name
-                        )
-                    })?;
-                    let mut webhook = HttpWebhookAgent::new(agent_cfg.name.clone(), url);
-                    if let Some(ref method) = agent_cfg.method {
-                        webhook = webhook.with_method(method.clone());
-                    }
-                    if let Some(ref headers) = agent_cfg.headers {
-                        webhook = webhook.with_headers(headers.clone());
-                    }
-                    Box::new(webhook)
-                }
-                AgentType::Cron => {
-                    let schedule = agent_cfg.schedule.clone().ok_or_else(|| {
-                        format!("agent '{}': cron type requires 'schedule'", agent_cfg.name)
-                    })?;
-                    let mut cron = CronAgent::new(agent_cfg.name.clone(), schedule);
-                    // If provider+model+prompt are set, configure LLM action
-                    if let (Some(provider), Some(model), Some(prompt)) =
-                        (&agent_cfg.provider, &agent_cfg.model, &agent_cfg.prompt)
-                    {
-                        cron =
-                            cron.with_llm_action(provider.clone(), model.clone(), prompt.clone());
-                    } else if let Some(ref url) = agent_cfg.url {
-                        cron = cron.with_http_action(url.clone());
-                    }
-                    Box::new(cron)
-                }
-                AgentType::Pipeline => {
-                    let steps = agent_cfg.steps.clone().ok_or_else(|| {
-                        format!("agent '{}': pipeline type requires 'steps'", agent_cfg.name)
-                    })?;
-                    Box::new(PipelineAgent::new(agent_cfg.name.clone(), steps))
-                }
-            };
+            let behavior = build_behavior(agent_cfg)?;
 
             let pid = rt.spawn(behavior);
             if let Err(e) = rt.engine_mut().register_name(agent_cfg.name.clone(), pid) {
@@ -127,6 +96,12 @@ impl Daemon {
         let app_state = AppState {
             runtime: self.runtime.clone(),
             approval_store: self.approval_store.clone(),
+            bearer_token: self
+                .config
+                .daemon
+                .auth
+                .as_ref()
+                .map(|auth| auth.bearer_token.clone()),
         };
 
         // Scheduler tick loop in a background tokio task
@@ -210,6 +185,30 @@ auto_start = true
         let rt = daemon.runtime.lock().await;
         // One agent should have been spawned
         assert_eq!(rt.process_count(), 1);
+    }
+
+    #[test]
+    fn test_daemon_wires_budget_when_configured() {
+        let cfg = DaemonConfig::from_toml(r#"
+[daemon]
+bind = "127.0.0.1:0"
+db_path = ":memory:"
+
+[[agents]]
+name = "budgeted"
+type = "llm"
+model = "test-model"
+auto_start = true
+
+[agents.budget]
+token_limit = 5000
+cost_limit_usd = 1.0
+"#).unwrap();
+        // Daemon::new must succeed when budget is configured
+        let daemon = Daemon::new(cfg).unwrap();
+        // Verify the budget gate is active on the runtime
+        let rt = daemon.runtime.blocking_lock();
+        assert!(rt.budget_gate().is_some(), "budget gate should be set when budget config is present");
     }
 
     #[tokio::test]
