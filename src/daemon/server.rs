@@ -33,6 +33,7 @@ impl ApiError {
             "not_found" => StatusCode::NOT_FOUND,
             "conflict" => StatusCode::CONFLICT,
             "bad_request" => StatusCode::BAD_REQUEST,
+            "internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(Self { error: error.into(), code }))
@@ -157,8 +158,9 @@ struct SendBody {
 async fn send_message(
     State(state): State<AppState>,
     Path(pid): Path<u64>,
-    Json(body): Json<SendBody>,
+    body: Result<Json<SendBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<serde_json::Value> {
+    let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
     let mut rt = state.runtime.lock().await;
     if rt.get_process(Pid::from_raw(pid)).is_none() {
         return Err(ApiError::new("not_found", format!("process {pid} not found")));
@@ -187,8 +189,9 @@ struct SpawnBody {
 
 async fn spawn_agent(
     State(state): State<AppState>,
-    Json(body): Json<SpawnBody>,
+    body: Result<Json<SpawnBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<serde_json::Value> {
+    let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
     let mut rt = state.runtime.lock().await;
     if rt.whereis(&body.name).is_some() {
         return Err(ApiError::new("conflict", format!("agent '{}' already exists", body.name)));
@@ -235,8 +238,9 @@ struct ResolveBody {
 async fn resolve_approval(
     State(state): State<AppState>,
     Path(id): Path<u64>,
-    Json(body): Json<ResolveBody>,
+    body: Result<Json<ResolveBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<serde_json::Value> {
+    let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
     if !["approve", "deny", "respond"].contains(&body.action.as_str()) {
         return Err(ApiError::new(
             "bad_request",
@@ -493,7 +497,7 @@ mod tests {
     async fn test_spawn_duplicate_name_returns_json_error() {
         let app = build_router(make_state());
         // First spawn succeeds
-        app.clone()
+        let first = app.clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -504,6 +508,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
         // Second spawn — conflict
         let resp = app
             .oneshot(
