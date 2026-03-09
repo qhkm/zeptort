@@ -35,6 +35,32 @@ If the process crashes after the LLM call completes but before it processes the 
 
 ---
 
+## The Journey
+
+zeptort didn't start here. It took three iterations to get to this point.
+
+### Attempt 1: Replicate Erlang
+
+We started by building a faithful Erlang/BEAM runtime in Rust — sync scheduler, reduction counting, preemptive scheduling, crossbeam channels bridging to tokio for async I/O. It was a proper BEAM replica with supervision trees, ETS/DETS tables, hot code upgrades, and 342 tests.
+
+The problem: Erlang processes do CPU work between I/O calls — pattern matching, list operations, binary parsing. AI agents don't. They send a prompt, wait 2-30 seconds for an LLM response, then process it. The sync scheduler couldn't `await`, so every LLM call required two thread hops, two channel serializations, and manually splitting handler logic across multiple invocations with correlation IDs. A simple "call LLM, use result" became a state machine.
+
+Reduction counting — the heart of BEAM scheduling — modeled the wrong resource. AI agents don't consume CPU. They consume tokens, dollars, and API quota.
+
+### Attempt 2: Just Make It Async
+
+We rewrote with tokio tasks — one per process, `await` directly in handlers. Natural to write, 4x smaller codebase. But it made the runtime blind. When a process calls `self.llm.chat(prompt).await`, the runtime doesn't know what's happening, what it costs, or whether policy allows it. If the process crashes after the LLM call but before saving the result, the call re-executes on restart — double cost, possibly different answer. No journaling, no replay, no budget enforcement possible.
+
+### Attempt 3: Declare, Don't Execute
+
+The fix: processes don't execute effects. They **describe** them. `StepResult::Suspend(EffectRequest { kind: LlmCall, ... })` tells the runtime "I want to call an LLM." The runtime journals it, budget-checks it, policy-checks it, dispatches it, records the result, and delivers it back.
+
+This is the [Temporal](https://temporal.io/) pattern: deterministic shell + nondeterministic effects. The handler is replayable. The I/O is recorded. Crash recovery substitutes recorded results instead of re-executing.
+
+The tradeoff: handlers become manual state machines (request in one turn, receive result in the next). But every capability that matters — journaling, replay, budget gating, policy enforcement, idempotency, compensation — becomes possible. For AI agents that cost real money per call, this tradeoff is worth it.
+
+---
+
 ## The Problem
 
 AI agents fail. They hallucinate, loop infinitely, exhaust budgets, panic on unexpected inputs. When one agent in a swarm fails, it often takes down the entire workflow. Worse: if a crash happens after an expensive LLM call, the call re-executes on restart — double cost, possibly different result.
@@ -110,34 +136,119 @@ Processes are not tokio tasks. They are `ProcessEntry` structs stepped by the sc
 
 ---
 
-## Quick Start
+## How to Use
 
-```bash
-# Clone and build
-git clone https://github.com/qhkm/zeptort.git
-cd zeptort
-cargo build
+zeptort offers two modes:
 
-# Run all tests
-cargo test    # 471 tests
+### Option 1: Config-driven daemon (no Rust code needed)
+
+```toml
+# zeptort.toml
+[daemon]
+bind = "127.0.0.1:9090"
+
+[[agents]]
+name = "researcher"
+type = "llm"
+provider = "anthropic"
+model = "claude-sonnet-4"
+system_prompt = "You are a research assistant."
+tools = ["web_fetch"]
+auto_start = true
+
+[agents.budget]
+token_limit = 100000
+cost_limit_usd = 5.00
 ```
 
-### Programmatic Usage
+```bash
+zeptort daemon                    # start all agents
+curl localhost:9090/processes     # list running agents
+curl -X POST localhost:9090/processes/1/send -d '{"text": "research quantum computing"}'
+```
+
+Built-in agent types: `llm`, `http_webhook`, `cron`, `pipeline`. Full REST + MCP control plane included.
+
+### Option 2: Rust library (full control)
+
+```bash
+cargo add zeptort
+```
+
+```rust
+use zeptort::core::behavior::{StepBehavior, BehaviorMeta};
+use zeptort::core::message::{Envelope, EnvelopePayload, Payload};
+use zeptort::core::step_result::StepResult;
+use zeptort::core::effect::{EffectRequest, EffectKind};
+use zeptort::core::turn_context::TurnContext;
+use zeptort::error::Reason;
+
+struct MyAgent { state: String }
+
+impl StepBehavior for MyAgent {
+    fn init(&mut self, _checkpoint: Option<Vec<u8>>) -> StepResult {
+        StepResult::Continue
+    }
+
+    fn handle(&mut self, msg: Envelope, ctx: &mut TurnContext) -> StepResult {
+        match &msg.payload {
+            // User message — request LLM call
+            EnvelopePayload::User(Payload::Text(text)) => {
+                StepResult::Suspend(EffectRequest::new(
+                    EffectKind::LlmCall,
+                    serde_json::json!({ "prompt": text, "model": "claude-sonnet-4" }),
+                ))
+            }
+            // Effect result — store it
+            EnvelopePayload::Effect(result) => {
+                if let Some(output) = &result.output {
+                    self.state = output.to_string();
+                }
+                StepResult::Continue
+            }
+            _ => StepResult::Continue,
+        }
+    }
+
+    fn terminate(&mut self, _reason: &Reason) {}
+
+    fn snapshot(&self) -> Option<Vec<u8>> {
+        Some(self.state.as_bytes().to_vec())
+    }
+
+    fn restore(&mut self, state: &[u8]) -> Result<(), String> {
+        self.state = String::from_utf8_lossy(state).into();
+        Ok(())
+    }
+
+    fn meta(&self) -> Option<BehaviorMeta> {
+        Some(BehaviorMeta { module: "my_agent".into(), version: "1.0.0".into() })
+    }
+}
+```
 
 ```rust
 use zeptort::kernel::runtime::SchedulerRuntime;
-use zeptort::core::behavior::StepBehavior;
 
-// Create runtime with journal + snapshots
 let mut runtime = SchedulerRuntime::new();
+let pid = runtime.spawn(Box::new(MyAgent { state: String::new() }));
 
-// Spawn a process with a custom behavior
-let pid = runtime.spawn(Box::new(MyAgentBehavior::new()));
+runtime.send(pid, "What is the capital of France?");
 
-// Run the scheduler loop
 while runtime.tick() {
-    // Processes execute, effects dispatch, supervision handles failures
+    // processes execute, effects dispatch, supervision handles failures
 }
+```
+
+See [docs/GUIDE.md](docs/GUIDE.md) for the full walkthrough: supervision, durability, budget gating, human approval, behavior versioning, and crash recovery.
+
+### Build & Test
+
+```bash
+git clone https://github.com/qhkm/zeptort.git
+cd zeptort
+cargo build
+cargo test    # 471 tests
 ```
 
 ---
