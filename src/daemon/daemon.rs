@@ -23,9 +23,8 @@ fn aggregate_budget(
     let cost_limit_microdollars = budgets
         .iter()
         .filter_map(|b| b.cost_limit_usd)
-        .map(|usd| (usd * 1_000_000.0) as u64)
-        .min()
-        .filter(|&v| v > 0);
+        .map(|usd| (usd * 1_000_000.0).round() as u64)
+        .min();
     // Don't wire a gate when no concrete limit was actually specified.
     if token_limit.is_none() && cost_limit_microdollars.is_none() {
         return None;
@@ -216,7 +215,9 @@ impl Daemon {
                                         Ok(behavior) => {
                                             let pid = rt.spawn(behavior);
                                             pid_to_name.insert(pid, name.clone());
-                                            let _ = rt.engine_mut().register_name(name.clone(), pid);
+                                            if let Err(e) = rt.engine_mut().register_name(name.clone(), pid) {
+                                                tracing::warn!(agent = %name, error = %e, "restarted agent but failed to register name");
+                                            }
                                             tracing::info!(
                                                 agent = %name,
                                                 pid = pid.raw(),
