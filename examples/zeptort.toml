@@ -1,0 +1,10 @@
+[daemon]
+bind = "127.0.0.1:9090"
+
+[[agents]]
+name = "researcher"
+type = "llm"
+provider = "anthropic"
+model = "claude-sonnet-4"
+system_prompt = "You are a research assistant."
+auto_start = true
