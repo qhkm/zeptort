@@ -3,23 +3,43 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, State},
-    http::StatusCode,
-    response::Json,
+    http::{header, HeaderMap, Request, StatusCode},
+    middleware::{self, Next},
+    response::{Json, Response},
     routing::{get, post},
     Router,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::daemon::behaviors::cron::CronAgent;
-use crate::daemon::behaviors::http_webhook::HttpWebhookAgent;
-use crate::daemon::behaviors::llm_agent::LlmAgent;
-use crate::daemon::behaviors::pipeline::PipelineAgent;
-use crate::daemon::config::AgentType;
 use crate::core::message::Envelope;
+use crate::daemon::config::{AgentConfig, AgentType};
+use crate::daemon::factory::{build_behavior, validate_runtime_dependencies};
 use crate::kernel::approval_store::ApprovalStore;
 use crate::kernel::runtime::SchedulerRuntime;
 use crate::pid::Pid;
+
+#[derive(Serialize)]
+struct ApiError {
+    error: String,
+    code: &'static str,
+}
+
+impl ApiError {
+    fn new(code: &'static str, error: impl Into<String>) -> (StatusCode, Json<Self>) {
+        let status = match code {
+            "unauthorized" => StatusCode::UNAUTHORIZED,
+            "forbidden" => StatusCode::FORBIDDEN,
+            "not_found" => StatusCode::NOT_FOUND,
+            "conflict" => StatusCode::CONFLICT,
+            "bad_request" => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(Self { error: error.into(), code }))
+    }
+}
+
+type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 pub type SharedRuntime = Arc<Mutex<SchedulerRuntime>>;
 
@@ -27,11 +47,11 @@ pub type SharedRuntime = Arc<Mutex<SchedulerRuntime>>;
 pub struct AppState {
     pub runtime: SharedRuntime,
     pub approval_store: ApprovalStore,
+    pub bearer_token: Option<String>,
 }
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    let protected = Router::new()
         .route("/metrics", get(metrics))
         .route("/processes", get(list_processes))
         .route("/processes/{pid}", get(get_process))
@@ -40,7 +60,36 @@ pub fn build_router(state: AppState) -> Router {
         .route("/kill/{pid}", post(kill_process))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{id}/resolve", post(resolve_approval))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
         .with_state(state)
+}
+
+async fn require_bearer_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<ApiError>)> {
+    let Some(expected_token) = state.bearer_token.as_deref() else {
+        return Ok(next.run(request).await);
+    };
+
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    let expected = format!("Bearer {expected_token}");
+
+    match auth_header {
+        Some(value) if value == expected => Ok(next.run(request).await),
+        _ => Err(ApiError::new("unauthorized", "missing or invalid bearer token")),
+    }
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -87,7 +136,7 @@ async fn list_processes(State(state): State<AppState>) -> Json<Vec<ProcessInfo>>
 async fn get_process(
     State(state): State<AppState>,
     Path(pid): Path<u64>,
-) -> Result<Json<ProcessInfo>, StatusCode> {
+) -> ApiResult<ProcessInfo> {
     let rt = state.runtime.lock().await;
     if let Some((name, pstate)) = rt.get_process(Pid::from_raw(pid)) {
         Ok(Json(ProcessInfo {
@@ -96,7 +145,7 @@ async fn get_process(
             state: format!("{:?}", pstate),
         }))
     } else {
-        Err(StatusCode::NOT_FOUND)
+        Err(ApiError::new("not_found", format!("process {pid} not found")))
     }
 }
 
@@ -109,14 +158,14 @@ async fn send_message(
     State(state): State<AppState>,
     Path(pid): Path<u64>,
     Json(body): Json<SendBody>,
-) -> StatusCode {
+) -> ApiResult<serde_json::Value> {
     let mut rt = state.runtime.lock().await;
     if rt.get_process(Pid::from_raw(pid)).is_none() {
-        return StatusCode::NOT_FOUND;
+        return Err(ApiError::new("not_found", format!("process {pid} not found")));
     }
     let env = Envelope::text(Pid::from_raw(pid), body.text);
     rt.send(env);
-    StatusCode::OK
+    Ok(Json(serde_json::json!({"ok": true})))
 }
 
 #[derive(Deserialize)]
@@ -139,27 +188,33 @@ struct SpawnBody {
 async fn spawn_agent(
     State(state): State<AppState>,
     Json(body): Json<SpawnBody>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> ApiResult<serde_json::Value> {
     let mut rt = state.runtime.lock().await;
     if rt.whereis(&body.name).is_some() {
-        return Err(StatusCode::CONFLICT);
+        return Err(ApiError::new("conflict", format!("agent '{}' already exists", body.name)));
     }
-    let behavior = build_behavior(&body, &rt)?;
+    let agent_cfg = build_agent_config(&body)?;
+    validate_runtime_dependencies(&agent_cfg, |step| rt.whereis(step).is_some())
+        .map_err(|e| ApiError::new("bad_request", e))?;
+    let behavior = build_behavior(&agent_cfg).map_err(|e| ApiError::new("bad_request", e))?;
     let pid = rt.spawn(behavior);
     rt.engine_mut()
         .register_name(body.name.clone(), pid)
-        .map_err(|_| StatusCode::CONFLICT)?;
+        .map_err(|e| ApiError::new("conflict", e))?;
     Ok(Json(
         serde_json::json!({"pid": pid.raw(), "name": body.name}),
     ))
 }
 
-async fn kill_process(State(state): State<AppState>, Path(pid): Path<u64>) -> StatusCode {
+async fn kill_process(
+    State(state): State<AppState>,
+    Path(pid): Path<u64>,
+) -> ApiResult<serde_json::Value> {
     let mut rt = state.runtime.lock().await;
     if rt.kill(Pid::from_raw(pid)) {
-        StatusCode::OK
+        Ok(Json(serde_json::json!({"ok": true})))
     } else {
-        StatusCode::NOT_FOUND
+        Err(ApiError::new("not_found", format!("process {pid} not found")))
     }
 }
 
@@ -181,9 +236,12 @@ async fn resolve_approval(
     State(state): State<AppState>,
     Path(id): Path<u64>,
     Json(body): Json<ResolveBody>,
-) -> StatusCode {
+) -> ApiResult<serde_json::Value> {
     if !["approve", "deny", "respond"].contains(&body.action.as_str()) {
-        return StatusCode::BAD_REQUEST;
+        return Err(ApiError::new(
+            "bad_request",
+            format!("unknown action '{}'; expected approve, deny, or respond", body.action),
+        ));
     }
 
     let payload = match body.action.as_str() {
@@ -201,75 +259,35 @@ async fn resolve_approval(
         rt.resolve_approval(id, &body.action, payload)
     };
     if resolved {
-        StatusCode::OK
+        Ok(Json(serde_json::json!({"ok": true})))
     } else if state.approval_store.is_pending(id) {
-        StatusCode::INTERNAL_SERVER_ERROR
+        Err(ApiError::new("internal_error", format!("approval {id} could not be resolved")))
     } else {
-        StatusCode::NOT_FOUND
+        Err(ApiError::new("not_found", format!("approval {id} not found")))
     }
 }
 
-fn build_behavior(
-    body: &SpawnBody,
-    rt: &SchedulerRuntime,
-) -> Result<Box<dyn crate::core::behavior::StepBehavior>, StatusCode> {
-    let agent_type = match body.agent_type.as_str() {
-        "llm" => AgentType::Llm,
-        "http_webhook" => AgentType::HttpWebhook,
-        "cron" => AgentType::Cron,
-        "pipeline" => AgentType::Pipeline,
-        _ => return Err(StatusCode::BAD_REQUEST),
-    };
-
-    match agent_type {
-        AgentType::Llm => Ok(Box::new(LlmAgent::new(
-            body.name.clone(),
-            body.provider.clone().unwrap_or_else(|| "anthropic".into()),
-            body.model.clone().ok_or(StatusCode::BAD_REQUEST)?,
-            body.system_prompt.clone().unwrap_or_default(),
-            body.tools.clone().unwrap_or_default(),
-        ))),
-        AgentType::HttpWebhook => {
-            let mut webhook = HttpWebhookAgent::new(
-                body.name.clone(),
-                body.url.clone().ok_or(StatusCode::BAD_REQUEST)?,
-            );
-            if let Some(method) = &body.method {
-                webhook = webhook.with_method(method.clone());
-            }
-            if let Some(headers) = &body.headers {
-                webhook = webhook.with_headers(headers.clone());
-            }
-            Ok(Box::new(webhook))
-        }
-        AgentType::Cron => {
-            let mut cron = CronAgent::new(
-                body.name.clone(),
-                body.schedule.clone().ok_or(StatusCode::BAD_REQUEST)?,
-            );
-            if let (Some(provider), Some(model), Some(prompt)) =
-                (&body.provider, &body.model, &body.prompt)
-            {
-                cron = cron.with_llm_action(
-                    provider.clone(),
-                    model.clone(),
-                    prompt.clone(),
-                );
-            } else if let Some(url) = &body.url {
-                cron = cron.with_http_action(url.clone());
-            } else {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Ok(Box::new(cron))
-        }
-        AgentType::Pipeline => {
-            let steps = body.steps.clone().ok_or(StatusCode::BAD_REQUEST)?;
-            if steps.is_empty() || steps.iter().any(|step| rt.whereis(step).is_none()) {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Ok(Box::new(PipelineAgent::new(body.name.clone(), steps)))
-        }
-    }
+fn build_agent_config(body: &SpawnBody) -> Result<AgentConfig, (StatusCode, Json<ApiError>)> {
+    Ok(AgentConfig {
+        name: body.name.clone(),
+        agent_type: body
+            .agent_type
+            .parse::<AgentType>()
+            .map_err(|e| ApiError::new("bad_request", format!("invalid agent type: {e}")))?,
+        provider: body.provider.clone(),
+        model: body.model.clone(),
+        system_prompt: body.system_prompt.clone(),
+        tools: body.tools.clone(),
+        url: body.url.clone(),
+        method: body.method.clone(),
+        headers: body.headers.clone(),
+        schedule: body.schedule.clone(),
+        prompt: body.prompt.clone(),
+        steps: body.steps.clone(),
+        auto_start: true,
+        budget: None,
+        supervision: None,
+    })
 }
 
 #[cfg(test)]
@@ -283,6 +301,7 @@ mod tests {
         AppState {
             runtime: Arc::new(Mutex::new(SchedulerRuntime::new())),
             approval_store: ApprovalStore::new(),
+            bearer_token: None,
         }
     }
 
@@ -375,5 +394,131 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_auth_required_when_token_configured() {
+        let mut state = make_state();
+        state.bearer_token = Some("secret".into());
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/processes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_auth_accepts_bearer_token() {
+        let mut state = make_state();
+        state.bearer_token = Some("secret".into());
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/processes")
+                    .header("authorization", "Bearer secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_health_remains_open_with_auth_enabled() {
+        let mut state = make_state();
+        state.bearer_token = Some("secret".into());
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_auth_failure_returns_json_error() {
+        let mut state = make_state();
+        state.bearer_token = Some("secret".into());
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/processes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "unauthorized");
+    }
+
+    #[tokio::test]
+    async fn test_spawn_bad_type_returns_json_error() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spawn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"x","type":"bad_type"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "bad_request");
+        assert!(json["error"].as_str().unwrap().len() > 0);
+    }
+
+    #[tokio::test]
+    async fn test_spawn_duplicate_name_returns_json_error() {
+        let app = build_router(make_state());
+        // First spawn succeeds
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spawn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"dup","type":"llm","model":"test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Second spawn — conflict
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spawn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"dup","type":"llm","model":"test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "conflict");
     }
 }
