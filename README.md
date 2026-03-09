@@ -14,7 +14,7 @@
 
 ## What
 
-zeptort is a process runtime where AI agents run as isolated, supervised, durable actors. Every side effect (LLM call, HTTP request, DB query) is declared as an intent, journaled before dispatch, and replayable on crash recovery.
+ZeptoRT is a process runtime where AI agents run as isolated, supervised, durable actors. Every side effect (LLM call, HTTP request, DB query) is declared as an intent, journaled before dispatch, and replayable on crash recovery.
 
 The core insight: **agents don't execute I/O directly. They describe what they want. The runtime decides if, when, and how to execute it.**
 
@@ -37,7 +37,7 @@ If the process crashes after the LLM call completes but before it processes the 
 
 ## The Journey
 
-zeptort didn't start here. It took three iterations to get to this point.
+ZeptoRT didn't start here. It took three iterations to get to this point.
 
 ### Attempt 1: Replicate Erlang
 
@@ -67,7 +67,7 @@ AI agents fail. They hallucinate, loop infinitely, exhaust budgets, panic on une
 
 ## The Solution
 
-zeptort treats failure as normal and effects as data:
+ZeptoRT treats failure as normal and effects as data:
 
 1. **Every effect is journaled** before dispatch — crash recovery replays recorded results
 2. **Every effect is budget-checked** before dispatch — no surprise $500 LLM bills
@@ -138,7 +138,7 @@ Processes are not tokio tasks. They are `ProcessEntry` structs stepped by the sc
 
 ## How to Use
 
-zeptort offers two modes:
+ZeptoRT offers two modes:
 
 ### Option 1: Config-driven daemon (no Rust code needed)
 
@@ -255,7 +255,7 @@ cargo test    # 535 tests
 
 ## Design Lineage
 
-| Concept | Inspiration | How zeptort adapts it |
+| Concept | Inspiration | How ZeptoRT adapts it |
 |---|---|---|
 | Processes + mailboxes | Erlang/BEAM | Isolated state machines communicating via messages |
 | Supervision trees | Erlang/OTP | OneForOne, OneForAll, RestForOne with backoff and escalation |
@@ -287,7 +287,7 @@ cargo test    # 535 tests
 
 ## Related
 
-- [ZeptoClaw](https://github.com/qhkm/zeptoclaw) — the agent framework zeptort orchestrates
+- [ZeptoClaw](https://github.com/qhkm/zeptoclaw) — the agent framework ZeptoRT orchestrates
 - [zeptoPM](https://github.com/qhkm/zeptopm) — PM2-style process manager for AI agents (config-driven, no SDK needed)
 - [The Zen of Erlang](https://ferd.ca/the-zen-of-erlang.html) — fault-tolerance philosophy
 
