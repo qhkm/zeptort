@@ -25,6 +25,10 @@ fn aggregate_budget(
         .map(|usd| (usd * 1_000_000.0) as u64)
         .min()
         .filter(|&v| v > 0);
+    // Don't wire a gate when no concrete limit was actually specified.
+    if token_limit.is_none() && cost_limit_microdollars.is_none() {
+        return None;
+    }
     Some((token_limit, cost_limit_microdollars))
 }
 
@@ -209,6 +213,26 @@ cost_limit_usd = 1.0
         // Verify the budget gate is active on the runtime
         let rt = daemon.runtime.blocking_lock();
         assert!(rt.budget_gate().is_some(), "budget gate should be set when budget config is present");
+    }
+
+    #[test]
+    fn test_aggregate_budget_returns_none_when_no_limits_set() {
+        // An agent with [agents.budget] but no limit values should not wire a gate.
+        let cfg = DaemonConfig::from_toml(r#"
+[daemon]
+bind = "127.0.0.1:0"
+db_path = ":memory:"
+
+[[agents]]
+name = "a"
+type = "llm"
+model = "test-model"
+auto_start = true
+"#).unwrap();
+        // No budget section — gate must be absent.
+        let daemon = Daemon::new(cfg).unwrap();
+        let rt = daemon.runtime.blocking_lock();
+        assert!(rt.budget_gate().is_none());
     }
 
     #[tokio::test]

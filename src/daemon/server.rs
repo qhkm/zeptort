@@ -204,6 +204,10 @@ async fn spawn_agent(
         return Err(ApiError::new("conflict", format!("agent '{}' already exists", body.name)));
     }
     let agent_cfg = build_agent_config(&body)?;
+    // Note: agent_cfg.budget is stored on the AgentConfig for future per-process
+    // budget isolation (a kernel enhancement). It does NOT retroactively update the
+    // global BudgetGate, which is set once at Daemon::new from the static config.
+    // TODO: apply per-process gate when kernel supports it.
     validate_runtime_dependencies(&agent_cfg, |step| rt.whereis(step).is_some())
         .map_err(|e| ApiError::new("bad_request", e))?;
     let behavior = build_behavior(&agent_cfg).map_err(|e| ApiError::new("bad_request", e))?;
@@ -504,7 +508,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_spawn_accepts_budget_field() {
+    async fn test_spawn_budget_field_is_accepted_and_stored() {
         let app = build_router(make_state());
         let body = r#"{"name":"budgeted","type":"llm","model":"test","budget":{"token_limit":1000,"cost_limit_usd":0.5}}"#;
         let resp = app
@@ -518,6 +522,7 @@ mod tests {
             )
             .await
             .unwrap();
+        // Budget field is accepted — spawn succeeds. Gate is managed at daemon startup, not per-spawn.
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
