@@ -183,6 +183,9 @@ impl Daemon {
                         for (pid, reason) in rt.take_completed() {
                             if let Some(name) = pid_to_name.remove(&pid) {
                                 if let Some(state) = supervision_map.get_mut(&name) {
+                                    // Prune stale timestamps outside the restart window.
+                                    let cutoff = now_ms.saturating_sub(state.config.restart_window_ms);
+                                    state.restart_timestamps.retain(|&t| t >= cutoff);
                                     let recent = state.recent_restarts(now_ms);
                                     if recent < state.config.max_restarts {
                                         let delay = state.backoff_ms(recent);
@@ -224,8 +227,10 @@ impl Daemon {
                                             tracing::error!(
                                                 agent = %name,
                                                 error = %e,
-                                                "failed to rebuild behavior on restart"
+                                                "failed to rebuild behavior on restart, will retry"
                                             );
+                                            // Re-queue with a 5-second retry delay rather than orphaning the agent.
+                                            still_pending.push((name, now_ms + 5_000));
                                         }
                                     }
                                 }
