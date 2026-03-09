@@ -1,6 +1,7 @@
 pub mod behavior;
 pub mod control;
 pub mod core;
+pub mod daemon;
 pub mod durability;
 pub mod effects;
 pub mod error;
