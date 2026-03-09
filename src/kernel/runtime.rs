@@ -884,6 +884,33 @@ impl SchedulerRuntime {
     &self.metrics
   }
 
+  /// List all processes.
+  pub fn list_processes(
+    &self,
+  ) -> Vec<(
+    Pid,
+    Option<String>,
+    crate::kernel::process_table::ProcessRuntimeState,
+  )> {
+    self.engine.list_processes()
+  }
+
+  /// Get a single process.
+  pub fn get_process(
+    &self,
+    pid: Pid,
+  ) -> Option<(
+    Option<String>,
+    crate::kernel::process_table::ProcessRuntimeState,
+  )> {
+    self.engine.get_process(pid)
+  }
+
+  /// Mutable access to the engine.
+  pub fn engine_mut(&mut self) -> &mut SchedulerEngine {
+    &mut self.engine
+  }
+
   /// Recover a process from durable storage
   /// (journal + snapshot).
   pub fn recover_process(

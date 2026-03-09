@@ -509,6 +509,37 @@ impl SchedulerEngine {
     }
   }
 
+  /// List all processes with their registered name and state.
+  pub fn list_processes(
+    &self,
+  ) -> Vec<(Pid, Option<String>, ProcessRuntimeState)> {
+    self
+      .processes
+      .iter()
+      .map(|(pid, entry)| {
+        let name = self
+          .name_registry
+          .registered_name(*pid)
+          .map(String::from);
+        (*pid, name, entry.state)
+      })
+      .collect()
+  }
+
+  /// Get a single process's name and state.
+  pub fn get_process(
+    &self,
+    pid: Pid,
+  ) -> Option<(Option<String>, ProcessRuntimeState)> {
+    self.processes.get(&pid).map(|entry| {
+      let name = self
+        .name_registry
+        .registered_name(pid)
+        .map(String::from);
+      (name, entry.state)
+    })
+  }
+
   /// Number of live processes.
   pub fn process_count(&self) -> usize {
     self.processes.len()
