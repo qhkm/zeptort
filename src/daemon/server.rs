@@ -116,6 +116,9 @@ async fn send_message(
   Json(body): Json<SendBody>,
 ) -> StatusCode {
   let mut rt = state.runtime.lock().unwrap();
+  if rt.get_process(Pid::from_raw(pid)).is_none() {
+    return StatusCode::NOT_FOUND;
+  }
   let env = Envelope::text(Pid::from_raw(pid), body.text);
   rt.send(env);
   StatusCode::OK
@@ -158,6 +161,8 @@ async fn spawn_agent(
       _ => return Err(StatusCode::BAD_REQUEST),
     };
   let pid = rt.spawn(behavior);
+  let _ =
+    rt.engine_mut().register_name(body.name.clone(), pid);
   Ok(Json(
     serde_json::json!({"pid": pid.raw(), "name": body.name}),
   ))
@@ -168,7 +173,7 @@ async fn kill_process(
   Path(pid): Path<u64>,
 ) -> StatusCode {
   let mut rt = state.runtime.lock().unwrap();
-  rt.engine_mut().kill(Pid::from_raw(pid));
+  rt.kill(Pid::from_raw(pid));
   StatusCode::OK
 }
 

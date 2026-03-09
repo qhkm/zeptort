@@ -23,6 +23,7 @@ pub struct LlmAgent {
   system_prompt: String,
   tools: Vec<String>,
   history: Vec<serde_json::Value>,
+  pending_user_text: Option<String>,
 }
 
 impl LlmAgent {
@@ -40,6 +41,7 @@ impl LlmAgent {
       system_prompt: system_prompt.into(),
       tools,
       history: Vec::new(),
+      pending_user_text: None,
     }
   }
 
@@ -95,12 +97,21 @@ impl LlmAgent {
     input
   }
 
-  /// Handle a successful effect result: extract assistant
-  /// content and append to history.
+  /// Handle a successful effect result: commit the pending
+  /// user message and assistant response to history.
   fn handle_effect_success(
     &mut self,
     result: &EffectResult,
   ) -> StepResult {
+    // Push the pending user message to history now that we
+    // have a successful response.
+    if let Some(user_text) = self.pending_user_text.take() {
+      self.history.push(serde_json::json!({
+        "role": "user",
+        "content": user_text,
+      }));
+    }
+
     if let Some(ref output) = result.output {
       // Extract content from the output. The LLM effect
       // executor is expected to return either a string or
@@ -150,11 +161,9 @@ impl StepBehavior for LlmAgent {
       EnvelopePayload::User(Payload::Text(text)) => {
         let user_text = text.clone();
 
-        // Add user message to history
-        self.history.push(serde_json::json!({
-          "role": "user",
-          "content": user_text,
-        }));
+        // Store pending user text; do NOT push to history yet
+        // to avoid duplication (build_messages appends it).
+        self.pending_user_text = Some(user_text.clone());
 
         let messages = self.build_messages(&user_text);
         let input = self.build_llm_input(messages);
@@ -193,6 +202,7 @@ impl StepBehavior for LlmAgent {
   fn snapshot(&self) -> Option<Vec<u8>> {
     let state = serde_json::json!({
       "history": self.history,
+      "pending_user_text": self.pending_user_text,
     });
     serde_json::to_vec(&state).ok()
   }
@@ -210,6 +220,10 @@ impl StepBehavior for LlmAgent {
         .as_array()
         .cloned()
         .unwrap_or_default();
+      self.pending_user_text = value
+        .get("pending_user_text")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
       Ok(())
     } else {
       Err("missing 'history' key in snapshot".into())
@@ -270,20 +284,21 @@ mod tests {
       assert_eq!(input["provider"], "anthropic");
       assert_eq!(input["model"], "claude-sonnet-4");
       let messages = input["messages"].as_array().unwrap();
-      // system + history (1 user entry from handle) + user
-      // The build_messages re-includes the user message,
-      // but the history already has it from handle().
-      // system (1) + history user (1) + trailing user (1) = 3
-      assert!(messages.len() >= 2);
+      // system (1) + user (1) = 2
+      assert_eq!(messages.len(), 2);
       assert_eq!(messages[0]["role"], "system");
+      assert_eq!(messages[1]["role"], "user");
+      assert_eq!(messages[1]["content"], "What is Rust?");
       // Tools should be included
       assert!(input.get("tools").is_some());
     }
 
-    // History should have the user message
-    assert_eq!(agent.history.len(), 1);
-    assert_eq!(agent.history[0]["role"], "user");
-    assert_eq!(agent.history[0]["content"], "What is Rust?");
+    // History should be empty; user message is pending
+    assert!(agent.history.is_empty());
+    assert_eq!(
+      agent.pending_user_text.as_deref(),
+      Some("What is Rust?")
+    );
   }
 
   #[test]
@@ -291,11 +306,18 @@ mod tests {
     let mut agent = make_agent();
     agent.init(None);
 
-    // First, send a user message to set up history
+    // First, send a user message to set up pending text
     let pid = Pid::from_raw(1);
     let mut ctx = TurnContext::new(pid);
     let msg = Envelope::text(pid, "Hello");
     let _ = agent.handle(msg, &mut ctx);
+
+    // History should be empty; user message is pending
+    assert!(agent.history.is_empty());
+    assert_eq!(
+      agent.pending_user_text.as_deref(),
+      Some("Hello")
+    );
 
     // Now simulate effect result with LLM response
     let effect_result = EffectResult::success(
@@ -311,14 +333,17 @@ mod tests {
 
     assert!(matches!(result, StepResult::Continue));
 
-    // History should have user + assistant
+    // History should have user + assistant (committed together)
     assert_eq!(agent.history.len(), 2);
     assert_eq!(agent.history[0]["role"], "user");
+    assert_eq!(agent.history[0]["content"], "Hello");
     assert_eq!(agent.history[1]["role"], "assistant");
     assert_eq!(
       agent.history[1]["content"],
       "Hello! How can I help you?"
     );
+    // Pending user text should be consumed
+    assert!(agent.pending_user_text.is_none());
   }
 
   #[test]
