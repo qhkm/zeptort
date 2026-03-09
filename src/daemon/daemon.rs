@@ -147,11 +147,20 @@ impl Daemon {
 
         info!("HTTP server stopped, draining tick loop");
         let _ = shutdown_tx.send(());
-        let _ = tokio::time::timeout(
+        match tokio::time::timeout(
             std::time::Duration::from_secs(5),
             tick_handle,
         )
-        .await;
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(join_err)) => {
+                tracing::error!(error = %join_err, "tick task failed during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("tick loop drain timed out after 5s, forcing exit");
+            }
+        }
 
         info!("shutdown complete");
         Ok(())
