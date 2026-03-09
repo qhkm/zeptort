@@ -1,0 +1,7 @@
+/target
+Cargo.lock
+*.db
+erl_crash.dump
+.DS_Store
+.env
+.worktrees/

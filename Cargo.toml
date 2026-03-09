@@ -1,0 +1,33 @@
+[package]
+name = "zeptort"
+version = "0.1.0"
+edition = "2021"
+description = "Durable turn-based process runtime for AI agents — journaled effects, snapshot recovery, OTP-style supervision"
+license = "MIT"
+repository = "https://github.com/qhkm/zeptort"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+async-trait = "0.1"
+dashmap = "6"
+tracing = "0.1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+futures = "0.3"
+crossbeam-deque = "0.8"
+crossbeam-channel = "0.5"
+rusqlite = { version = "0.31", features = ["bundled"] }
+reqwest = { version = "0.12", features = ["json", "stream"] }
+sha2 = "0.10"
+base64 = "0.22"
+axum = "0.8"
+
+[features]
+default = []
+integration_tests = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "test-util"] }
+tower = "0.5"
