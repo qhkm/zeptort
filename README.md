@@ -167,7 +167,7 @@ curl localhost:9090/processes     # list running agents
 curl -X POST localhost:9090/processes/1/send -d '{"text": "research quantum computing"}'
 ```
 
-Built-in agent types: `llm`, `http_webhook`, `cron`, `pipeline`. Full REST + MCP control plane included.
+Built-in agent types: `llm`, `http_webhook`, `cron`, `pipeline`. REST control plane included, plus MCP-style JSON-RPC at `POST /mcp`, and sessioned SSE discovery at `GET /mcp/sse` with message posting to the advertised `/mcp/messages?session_id=...` endpoint.
 
 ### Option 2: Rust library (full control)
 
@@ -285,10 +285,33 @@ cargo test    # 535 tests
 
 ---
 
+## Zepto Stack
+
+ZeptoRT is part of the Zepto stack — a modular system for running AI agents in production.
+
+```
+ZeptoPM        — orchestration, supervision, retries, job lifecycle
+    │
+    │  create(spec) + spawn(worker, args, env)
+    ▼
+ZeptoCapsule   — capsule creation, process isolation, resource enforcement
+    │
+    │  fork/namespace/microVM + stdio transport
+    ▼
+ZeptoClaw      — LLM calls, tool use, artifact production
+    │
+    └── JSON-line IPC over stdin/stdout back to ZeptoPM
+```
+
+| Layer | Repo | Role |
+|:------|:-----|:-----|
+| **ZeptoPM** | [qhkm/zeptopm](https://github.com/qhkm/zeptopm) | Process manager — config-driven daemon, HTTP API, pipelines, orchestration |
+| **ZeptoCapsule** | [qhkm/zeptocapsule](https://github.com/qhkm/zeptocapsule) | Sandbox — process/namespace/Firecracker isolation, resource limits, fallback chains |
+| **ZeptoRT** | [qhkm/zeptort](https://github.com/qhkm/zeptort) | Durable runtime — journaled effects, snapshot recovery, OTP-style supervision |
+| **ZeptoClaw** | [qhkm/zeptoclaw](https://github.com/qhkm/zeptoclaw) | Agent framework — 32 tools, 9 providers, 9 channels, container isolation |
+
 ## Related
 
-- [ZeptoClaw](https://github.com/qhkm/zeptoclaw) — the agent framework ZeptoRT orchestrates
-- [zeptoPM](https://github.com/qhkm/zeptopm) — PM2-style process manager for AI agents (config-driven, no SDK needed)
 - [The Zen of Erlang](https://ferd.ca/the-zen-of-erlang.html) — fault-tolerance philosophy
 
 ---
