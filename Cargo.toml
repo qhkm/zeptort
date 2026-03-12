@@ -34,6 +34,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+zeptocapsule = { path = "../zeptocapsule" }
 
 [features]
 default = []
@@ -42,3 +43,4 @@ integration_tests = []
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "test-util"] }
 tower = "0.5"
+tempfile = "3"

@@ -413,10 +413,19 @@ curl -X POST localhost:9090/spawn \
 # Kill a process
 curl -X POST localhost:9090/kill/3
 
-# Hot-reload config (add/remove agents without restart)
+# Hot-reload config-managed agents without restart
 curl -X POST localhost:9090/config/reload
 
 # Check health and metrics
 curl localhost:9090/health
 curl localhost:9090/metrics
+
+# MCP initialize
+curl -X POST localhost:9090/mcp \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
 ```
+
+`POST /config/reload` reconciles agents declared in the TOML file. Ad-hoc agents created with `POST /spawn` are left running.
+
+For the sessioned MCP transport, open `GET /mcp/sse` first and post JSON-RPC requests to the `/mcp/messages?session_id=...` endpoint advertised by the stream. The initial SSE events also advertise the available notification methods, the `notifications/list` schema-discovery method, and a `session_meta` event with the idle timeout plus reconnect/heartbeat hints. MCP sessions expire after 90 seconds without a message on the session-bound endpoint, so long-lived clients should send regular `ping` calls if they are otherwise idle. Reconnecting clients can send `Last-Event-ID` to replay retained notification frames; if the requested id is outside the retained window, the stream emits `resync_required` before the fresh bootstrap. If a client posts to an expired or unknown session, the daemon returns a JSON-RPC error with reconnect details in `error.data`. The SSE channel then emits daemon/runtime notifications for process lifecycle, effect lifecycle, policy decisions, supervision activity, budget events, approvals, and config reloads.

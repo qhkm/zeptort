@@ -43,6 +43,7 @@ pub struct SchedulerEngine {
     rollback_pids: Vec<Pid>,
     spawn_requests: Vec<Box<dyn crate::core::behavior::StepBehavior>>,
     budget_debits: Vec<(Pid, u64, u64)>,
+    supervisor_restarts: Vec<(Pid, String, String)>,
     max_reductions: u32,
     completed: Vec<(Pid, Reason)>,
     timer_wheel: TimerWheel,
@@ -65,6 +66,7 @@ impl SchedulerEngine {
             rollback_pids: Vec::new(),
             spawn_requests: Vec::new(),
             budget_debits: Vec::new(),
+            supervisor_restarts: Vec::new(),
             max_reductions: 200,
             completed: Vec::new(),
             timer_wheel: TimerWheel::new(),
@@ -238,6 +240,9 @@ impl SchedulerEngine {
                         cost_microdollars,
                     } => {
                         self.budget_debits.push((pid, tokens, cost_microdollars));
+                    }
+                    TurnIntent::EmitSupervisorRestart { child_id, strategy } => {
+                        self.supervisor_restarts.push((pid, child_id, strategy));
                     }
                     TurnIntent::RegisterName(name) => {
                         let _ = self.name_registry.register(name, pid);
@@ -425,6 +430,11 @@ impl SchedulerEngine {
         std::mem::take(&mut self.budget_debits)
     }
 
+    /// Take queued supervisor restart observability events.
+    pub fn take_supervisor_restarts(&mut self) -> Vec<(Pid, String, String)> {
+        std::mem::take(&mut self.supervisor_restarts)
+    }
+
     /// Take the accumulated expired-message count and reset
     /// it to zero.
     pub fn take_pending_expired_count(&mut self) -> usize {
@@ -541,11 +551,51 @@ impl SchedulerEngine {
     }
 
     /// Insert a pre-built process entry (for recovery).
-    pub fn insert_process(&mut self, mut entry: ProcessEntry) {
+    pub fn insert_process(&mut self, entry: ProcessEntry) {
+        self.insert_process_with_state(entry, ProcessRuntimeState::Ready);
+    }
+
+    /// Insert a recovered process with an explicit runtime state.
+    pub fn insert_process_with_state(
+        &mut self,
+        mut entry: ProcessEntry,
+        state: ProcessRuntimeState,
+    ) {
         let pid = entry.pid;
-        entry.state = ProcessRuntimeState::Ready;
+        entry.state = state;
         self.processes.insert(pid, entry);
-        self.ready_queue.push(pid);
+        if state == ProcessRuntimeState::Ready {
+            self.ready_queue.push(pid);
+        }
+    }
+
+    /// Restore an in-flight effect for a recovered process.
+    pub fn restore_pending_effect(
+        &mut self,
+        pid: Pid,
+        request: EffectRequest,
+        state: EffectState,
+    ) -> Result<(), String> {
+        if !self.processes.contains_key(&pid) {
+            return Err(format!("process {} not found", pid.raw()));
+        }
+
+        let effect_id = request.effect_id.raw();
+        self.pending_effects.insert(
+            effect_id,
+            PendingEffect {
+                pid,
+                request,
+                state: state.clone(),
+                created_at_ms: self.clock_ms,
+            },
+        );
+
+        if let Some(proc) = self.processes.get_mut(&pid) {
+            proc.state = ProcessRuntimeState::WaitingEffect(effect_id);
+        }
+
+        Ok(())
     }
 
     /// Schedule a timer directly (for recovery).
@@ -1271,5 +1321,34 @@ mod tests {
             engine.effect_state(effect_id.raw()).is_none(),
             "effect state should be gone after delivery"
         );
+    }
+
+    #[test]
+    fn test_scheduler_restore_pending_effect() {
+        let mut engine = SchedulerEngine::new();
+        let pid = engine.spawn(Box::new(Echo));
+        let request = EffectRequest::new(EffectKind::LlmCall, serde_json::json!({"prompt": "hi"}));
+        let effect_id = request.effect_id.raw();
+
+        engine
+            .restore_pending_effect(
+                pid,
+                request,
+                EffectState::Dispatched {
+                    dispatched_at_ms: 7,
+                },
+            )
+            .unwrap();
+
+        assert!(matches!(
+            engine.process_state(pid),
+            Some(ProcessRuntimeState::WaitingEffect(waiting)) if waiting == effect_id
+        ));
+        assert!(matches!(
+            engine.effect_state(effect_id),
+            Some(EffectState::Dispatched {
+                dispatched_at_ms: 7
+            })
+        ));
     }
 }

@@ -50,7 +50,8 @@ impl BudgetGate {
     /// Phase 2: record actual usage after LLM response.
     pub fn commit(&self, actual_tokens: u64, cost_microdollars: u64) {
         self.tokens_used.fetch_add(actual_tokens, Ordering::Relaxed);
-        self.cost_used.fetch_add(cost_microdollars, Ordering::Relaxed);
+        self.cost_used
+            .fetch_add(cost_microdollars, Ordering::Relaxed);
     }
 
     /// Get current token usage.
@@ -61,6 +62,16 @@ impl BudgetGate {
     /// Get current cost usage in microdollars.
     pub fn cost_used(&self) -> u64 {
         self.cost_used.load(Ordering::Relaxed)
+    }
+
+    /// Get configured token limit, if any.
+    pub fn token_limit(&self) -> Option<u64> {
+        self.token_limit
+    }
+
+    /// Get configured cost limit, if any.
+    pub fn cost_limit_microdollars(&self) -> Option<u64> {
+        self.cost_limit_microdollars
     }
 
     /// Reset usage counters (e.g., for a new billing period).

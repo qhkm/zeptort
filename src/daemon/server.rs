@@ -1,5 +1,7 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 
 use axum::{
     extract::{Path, State},
@@ -9,12 +11,15 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::core::message::Envelope;
-use crate::daemon::config::{AgentConfig, AgentType};
+use crate::daemon::config::{AgentConfig, AgentType, DaemonConfig};
 use crate::daemon::factory::{build_behavior, validate_runtime_dependencies};
+use crate::daemon::mcp;
+use crate::daemon::state::{AgentSupervisionState, ManagedAgentState, SharedManagedAgentState};
 use crate::kernel::approval_store::ApprovalStore;
 use crate::kernel::runtime::SchedulerRuntime;
 use crate::pid::Pid;
@@ -36,7 +41,13 @@ impl ApiError {
             "internal_error" => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status, Json(Self { error: error.into(), code }))
+        (
+            status,
+            Json(Self {
+                error: error.into(),
+                code,
+            }),
+        )
     }
 }
 
@@ -44,10 +55,20 @@ type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ApiError>)>;
 
 pub type SharedRuntime = Arc<Mutex<SchedulerRuntime>>;
 
+#[derive(Clone, Copy, Debug)]
+pub struct McpSessionState {
+    pub last_seen_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub runtime: SharedRuntime,
     pub approval_store: ApprovalStore,
+    pub managed_state: SharedManagedAgentState,
+    pub mcp_sessions: Arc<Mutex<HashMap<String, McpSessionState>>>,
+    pub mcp_events: tokio::sync::broadcast::Sender<mcp::McpEventFrame>,
+    pub mcp_event_seq: Arc<AtomicU64>,
+    pub mcp_event_log: Arc<StdMutex<VecDeque<mcp::McpEventFrame>>>,
     pub bearer_token: Option<String>,
 }
 
@@ -59,6 +80,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/processes/{pid}/send", post(send_message))
         .route("/spawn", post(spawn_agent))
         .route("/kill/{pid}", post(kill_process))
+        .route("/config/reload", post(reload_config))
+        .route("/journal/{pid}", get(get_journal))
+        .route("/snapshots/{pid}", get(list_snapshots))
+        .route("/mcp", post(mcp::handle))
+        .route("/mcp/messages", post(mcp::handle_session))
+        .route("/mcp/sse", get(mcp::sse))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{id}/resolve", post(resolve_approval))
         .route_layer(middleware::from_fn_with_state(
@@ -89,7 +116,10 @@ async fn require_bearer_auth(
 
     match auth_header {
         Some(value) if value == expected => Ok(next.run(request).await),
-        _ => Err(ApiError::new("unauthorized", "missing or invalid bearer token")),
+        _ => Err(ApiError::new(
+            "unauthorized",
+            "missing or invalid bearer token",
+        )),
     }
 }
 
@@ -146,7 +176,10 @@ async fn get_process(
             state: format!("{:?}", pstate),
         }))
     } else {
-        Err(ApiError::new("not_found", format!("process {pid} not found")))
+        Err(ApiError::new(
+            "not_found",
+            format!("process {pid} not found"),
+        ))
     }
 }
 
@@ -163,7 +196,10 @@ async fn send_message(
     let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
     let mut rt = state.runtime.lock().await;
     if rt.get_process(Pid::from_raw(pid)).is_none() {
-        return Err(ApiError::new("not_found", format!("process {pid} not found")));
+        return Err(ApiError::new(
+            "not_found",
+            format!("process {pid} not found"),
+        ));
     }
     let env = Envelope::text(Pid::from_raw(pid), body.text);
     rt.send(env);
@@ -194,6 +230,21 @@ struct SpawnBody {
     budget: Option<SpawnBudget>,
 }
 
+#[derive(Serialize)]
+struct ReloadResponse {
+    ok: bool,
+    added: Vec<String>,
+    removed: Vec<String>,
+    restarted: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct JournalEntryInfo {
+    pub(crate) id: Option<i64>,
+    pub(crate) entry_type: String,
+    pub(crate) payload_base64: Option<String>,
+}
+
 async fn spawn_agent(
     State(state): State<AppState>,
     body: Result<Json<SpawnBody>, axum::extract::rejection::JsonRejection>,
@@ -201,7 +252,10 @@ async fn spawn_agent(
     let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
     let mut rt = state.runtime.lock().await;
     if rt.whereis(&body.name).is_some() {
-        return Err(ApiError::new("conflict", format!("agent '{}' already exists", body.name)));
+        return Err(ApiError::new(
+            "conflict",
+            format!("agent '{}' already exists", body.name),
+        ));
     }
     let agent_cfg = build_agent_config(&body)?;
     // Note: agent_cfg.budget is stored on the AgentConfig for future per-process
@@ -220,6 +274,93 @@ async fn spawn_agent(
     ))
 }
 
+async fn reload_config(State(state): State<AppState>) -> ApiResult<ReloadResponse> {
+    let config_path = {
+        let managed_state = state.managed_state.lock().await;
+        managed_state.config_path.clone()
+    };
+    let config_path = config_path.ok_or_else(|| {
+        ApiError::new(
+            "bad_request",
+            "config reload is unavailable without a daemon config path",
+        )
+    })?;
+    let new_config = DaemonConfig::from_file(&config_path)
+        .map_err(|e| ApiError::new("bad_request", format!("config reload failed: {e}")))?;
+
+    let mut rt = state.runtime.lock().await;
+    let mut managed_state = state.managed_state.lock().await;
+
+    let old_agents = managed_state.managed_agents.clone();
+    let new_agents = new_config
+        .agents
+        .iter()
+        .cloned()
+        .map(|agent| (agent.name.clone(), agent))
+        .collect::<HashMap<_, _>>();
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut restarted = Vec::new();
+
+    for (name, old_agent) in &old_agents {
+        match new_agents.get(name) {
+            None => {
+                stop_named_agent(&mut rt, &mut managed_state, name);
+                removed.push(name.clone());
+            }
+            Some(new_agent) if old_agent != new_agent => {
+                stop_named_agent(&mut rt, &mut managed_state, name);
+                if new_agent.auto_start {
+                    spawn_named_agent(&mut rt, &mut managed_state, new_agent)
+                        .map_err(|e| ApiError::new("bad_request", e))?;
+                    restarted.push(name.clone());
+                } else if old_agent.auto_start {
+                    removed.push(name.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (name, new_agent) in &new_agents {
+        if old_agents.contains_key(name) {
+            continue;
+        }
+        if new_agent.auto_start {
+            spawn_named_agent(&mut rt, &mut managed_state, new_agent)
+                .map_err(|e| ApiError::new("bad_request", e))?;
+            added.push(name.clone());
+        }
+    }
+
+    for _ in 0..4 {
+        rt.tick();
+    }
+    let _ = rt.take_completed();
+
+    managed_state.managed_agents = new_agents;
+    managed_state.supervision_map = new_config
+        .agents
+        .iter()
+        .filter_map(|agent| {
+            agent.supervision.clone().map(|sup| {
+                (
+                    agent.name.clone(),
+                    AgentSupervisionState::new(sup, agent.clone()),
+                )
+            })
+        })
+        .collect();
+
+    Ok(Json(ReloadResponse {
+        ok: true,
+        added,
+        removed,
+        restarted,
+    }))
+}
+
 async fn kill_process(
     State(state): State<AppState>,
     Path(pid): Path<u64>,
@@ -228,8 +369,44 @@ async fn kill_process(
     if rt.kill(Pid::from_raw(pid)) {
         Ok(Json(serde_json::json!({"ok": true})))
     } else {
-        Err(ApiError::new("not_found", format!("process {pid} not found")))
+        Err(ApiError::new(
+            "not_found",
+            format!("process {pid} not found"),
+        ))
     }
+}
+
+async fn get_journal(
+    State(state): State<AppState>,
+    Path(pid): Path<u64>,
+) -> ApiResult<Vec<JournalEntryInfo>> {
+    let rt = state.runtime.lock().await;
+    let entries = rt
+        .replay_journal(Pid::from_raw(pid), 0)
+        .map_err(|e| ApiError::new("bad_request", e))?;
+    Ok(Json(
+        entries
+            .into_iter()
+            .map(|entry| JournalEntryInfo {
+                id: entry.id,
+                entry_type: format!("{:?}", entry.entry_type),
+                payload_base64: entry
+                    .payload
+                    .map(|payload| base64::engine::general_purpose::STANDARD.encode(payload)),
+            })
+            .collect(),
+    ))
+}
+
+async fn list_snapshots(
+    State(state): State<AppState>,
+    Path(pid): Path<u64>,
+) -> ApiResult<serde_json::Value> {
+    let rt = state.runtime.lock().await;
+    let snapshots = rt
+        .list_snapshots(Pid::from_raw(pid))
+        .map_err(|e| ApiError::new("bad_request", e))?;
+    Ok(Json(serde_json::json!(snapshots)))
 }
 
 async fn list_approvals(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -255,7 +432,10 @@ async fn resolve_approval(
     if !["approve", "deny", "respond"].contains(&body.action.as_str()) {
         return Err(ApiError::new(
             "bad_request",
-            format!("unknown action '{}'; expected approve, deny, or respond", body.action),
+            format!(
+                "unknown action '{}'; expected approve, deny, or respond",
+                body.action
+            ),
         ));
     }
 
@@ -276,9 +456,15 @@ async fn resolve_approval(
     if resolved {
         Ok(Json(serde_json::json!({"ok": true})))
     } else if state.approval_store.is_pending(id) {
-        Err(ApiError::new("internal_error", format!("approval {id} could not be resolved")))
+        Err(ApiError::new(
+            "internal_error",
+            format!("approval {id} could not be resolved"),
+        ))
     } else {
-        Err(ApiError::new("not_found", format!("approval {id} not found")))
+        Err(ApiError::new(
+            "not_found",
+            format!("approval {id} not found"),
+        ))
     }
 }
 
@@ -300,12 +486,40 @@ fn build_agent_config(body: &SpawnBody) -> Result<AgentConfig, (StatusCode, Json
         prompt: body.prompt.clone(),
         steps: body.steps.clone(),
         auto_start: true,
-        budget: body.budget.as_ref().map(|b| crate::daemon::config::BudgetConfig {
-            token_limit: b.token_limit,
-            cost_limit_usd: b.cost_limit_usd,
-        }),
+        budget: body
+            .budget
+            .as_ref()
+            .map(|b| crate::daemon::config::BudgetConfig {
+                token_limit: b.token_limit,
+                cost_limit_usd: b.cost_limit_usd,
+            }),
         supervision: None,
     })
+}
+
+fn spawn_named_agent(
+    rt: &mut SchedulerRuntime,
+    managed_state: &mut ManagedAgentState,
+    agent_cfg: &AgentConfig,
+) -> Result<Pid, String> {
+    validate_runtime_dependencies(agent_cfg, |step| {
+        rt.whereis(step).is_some() || managed_state.managed_agents.contains_key(step)
+    })?;
+    let behavior = build_behavior(agent_cfg)?;
+    let pid = rt.spawn(behavior);
+    rt.engine_mut().register_name(agent_cfg.name.clone(), pid)?;
+    managed_state
+        .pid_to_name
+        .insert(pid, agent_cfg.name.clone());
+    Ok(pid)
+}
+
+fn stop_named_agent(rt: &mut SchedulerRuntime, managed_state: &mut ManagedAgentState, name: &str) {
+    if let Some(pid) = rt.whereis(name) {
+        rt.engine_mut().unregister_name(name);
+        managed_state.pid_to_name.remove(&pid);
+        let _ = rt.kill(pid);
+    }
 }
 
 #[cfg(test)]
@@ -313,14 +527,48 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use std::io::Write;
+    use tempfile::NamedTempFile;
     use tower::ServiceExt;
 
     fn make_state() -> AppState {
+        let (mcp_events, _) = tokio::sync::broadcast::channel(128);
         AppState {
             runtime: Arc::new(Mutex::new(SchedulerRuntime::new())),
             approval_store: ApprovalStore::new(),
+            managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_events,
+            mcp_event_seq: Arc::new(AtomicU64::new(1)),
+            mcp_event_log: Arc::new(StdMutex::new(VecDeque::new())),
             bearer_token: None,
         }
+    }
+
+    fn make_durable_state() -> AppState {
+        let approval_store = ApprovalStore::new();
+        let (mcp_events, _) = tokio::sync::broadcast::channel(128);
+        AppState {
+            runtime: Arc::new(Mutex::new(SchedulerRuntime::with_durability_and_approval(
+                approval_store.clone(),
+            ))),
+            approval_store,
+            managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+            mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+            mcp_events,
+            mcp_event_seq: Arc::new(AtomicU64::new(1)),
+            mcp_event_log: Arc::new(StdMutex::new(VecDeque::new())),
+            bearer_token: None,
+        }
+    }
+
+    async fn install_managed_agent(state: &AppState, agent_cfg: &AgentConfig) {
+        let mut rt = state.runtime.lock().await;
+        let mut managed_state = state.managed_state.lock().await;
+        managed_state
+            .managed_agents
+            .insert(agent_cfg.name.clone(), agent_cfg.clone());
+        let _ = spawn_named_agent(&mut rt, &mut managed_state, agent_cfg).unwrap();
     }
 
     #[tokio::test]
@@ -481,7 +729,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["code"], "unauthorized");
     }
@@ -501,7 +751,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["code"], "bad_request");
         assert!(json["error"].as_str().unwrap().len() > 0);
@@ -530,7 +782,8 @@ mod tests {
     async fn test_spawn_duplicate_name_returns_json_error() {
         let app = build_router(make_state());
         // First spawn succeeds
-        let first = app.clone()
+        let first = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -555,8 +808,166 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::CONFLICT);
-        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["code"], "conflict");
+    }
+
+    #[tokio::test]
+    async fn test_reload_config_replaces_managed_agents() {
+        let initial_config = DaemonConfig::from_toml(
+            r#"
+[daemon]
+bind = "127.0.0.1:0"
+
+[[agents]]
+name = "alpha"
+type = "llm"
+model = "test-model"
+auto_start = true
+"#,
+        )
+        .unwrap();
+        let updated_config = r#"
+[daemon]
+bind = "127.0.0.1:0"
+
+[[agents]]
+name = "beta"
+type = "llm"
+model = "test-model"
+auto_start = true
+"#;
+
+        let mut temp = NamedTempFile::new().unwrap();
+        write!(
+            temp,
+            "{}",
+            r#"[daemon]
+bind = "127.0.0.1:0"
+
+[[agents]]
+name = "alpha"
+type = "llm"
+model = "test-model"
+auto_start = true
+"#
+        )
+        .unwrap();
+
+        let state = make_state();
+        state.managed_state.lock().await.config_path = Some(temp.path().to_path_buf());
+        for agent in &initial_config.agents {
+            if agent.auto_start {
+                install_managed_agent(&state, agent).await;
+            }
+        }
+
+        std::fs::write(temp.path(), updated_config).unwrap();
+
+        let app = build_router(state.clone());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/config/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["ok"], true);
+        assert_eq!(json["added"], serde_json::json!(["beta"]));
+        assert_eq!(json["removed"], serde_json::json!(["alpha"]));
+
+        let rt = state.runtime.lock().await;
+        assert!(rt.whereis("alpha").is_none());
+        assert!(rt.whereis("beta").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_journal_endpoint_returns_durable_entries() {
+        let app = build_router(make_durable_state());
+        let spawn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spawn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"name":"journaled","type":"llm","model":"test"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(spawn.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spawn_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pid = spawn_json["pid"].as_u64().unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/journal/{pid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(!json.as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_snapshots_endpoint_returns_array() {
+        let app = build_router(make_durable_state());
+        let spawn = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/spawn")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"snap","type":"llm","model":"test"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(spawn.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spawn_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pid = spawn_json["pid"].as_u64().unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/snapshots/{pid}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.is_array());
     }
 }

@@ -47,7 +47,9 @@ async fn main() {
                 .unwrap_or_else(|_| EnvFilter::new(&cfg.daemon.log_level));
             tracing_subscriber::fmt().with_env_filter(filter).init();
 
-            let daemon = match zeptort::daemon::daemon::Daemon::new(cfg) {
+            let daemon = match zeptort::daemon::daemon::Daemon::new(cfg)
+                .map(|daemon| daemon.with_config_path(config.clone()))
+            {
                 Ok(daemon) => daemon,
                 Err(e) => {
                     eprintln!("daemon init error: {e}");

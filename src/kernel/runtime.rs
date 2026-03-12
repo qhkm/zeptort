@@ -12,8 +12,10 @@ use crate::{
         message::Envelope,
     },
     durability::{
-        artifact_store::ArtifactBackend, idempotency::IdempotencyStore, journal::Journal,
-        snapshot::SnapshotStore,
+        artifact_store::ArtifactBackend,
+        idempotency::IdempotencyStore,
+        journal::{Journal, JournalEntry},
+        snapshot::{SnapshotInfo, SnapshotStore},
     },
     effects::config::ProviderConfig,
     error::Reason,
@@ -62,6 +64,7 @@ pub struct SchedulerRuntime {
     turn_executor: Option<TurnExecutor>,
     compensation_log: CompensationLog,
     pending_compensations: HashMap<u64, (Pid, CompensationSpec)>,
+    pending_effect_kinds: HashMap<u64, EffectKind>,
     idempotency_store: Option<IdempotencyStore>,
     artifact_store: Option<Arc<dyn ArtifactBackend>>,
     artifact_sweep_counter: u64,
@@ -76,6 +79,26 @@ pub struct SchedulerRuntime {
     metrics: Metrics,
 }
 
+fn persisted_artifact_count(result: &EffectResult) -> u64 {
+    result
+        .output
+        .as_ref()
+        .and_then(|value| value.get("artifacts"))
+        .and_then(|value| value.as_array())
+        .map(|artifacts| {
+            artifacts
+                .iter()
+                .filter(|artifact| {
+                    artifact
+                        .get("object_ref")
+                        .map(|value| value.is_object())
+                        .unwrap_or(false)
+                })
+                .count() as u64
+        })
+        .unwrap_or(0)
+}
+
 impl SchedulerRuntime {
     /// Create a runtime with in-memory durability (for testing).
     pub fn new() -> Self {
@@ -85,6 +108,7 @@ impl SchedulerRuntime {
             turn_executor: None,
             compensation_log: CompensationLog::new(),
             pending_compensations: HashMap::new(),
+            pending_effect_kinds: HashMap::new(),
             idempotency_store: None,
             artifact_store: None,
             artifact_sweep_counter: 0,
@@ -146,6 +170,7 @@ impl SchedulerRuntime {
             turn_executor: Some(turn_executor),
             compensation_log: CompensationLog::new(),
             pending_compensations: HashMap::new(),
+            pending_effect_kinds: HashMap::new(),
             idempotency_store: Some(idempotency_store),
             artifact_store: None,
             artifact_sweep_counter: 0,
@@ -334,6 +359,18 @@ impl SchedulerRuntime {
                             completion.result.effect_id.raw(),
                             EffectState::Completed(completion.result.status.clone()),
                         );
+                        let effect_id = completion.result.effect_id.raw();
+                        let effect_status = completion.result.status.clone();
+                        let effect_kind = self.pending_effect_kinds.remove(&effect_id);
+                        let pid = completion.pid;
+                        if let Some(effect_kind) = effect_kind {
+                            self.event_bus.emit(RuntimeEvent::EffectCompleted {
+                                pid,
+                                effect_id,
+                                kind: effect_kind,
+                                status: format!("{effect_status:?}"),
+                            });
+                        }
 
                         // Record compensation if effect succeeded
                         if completion.result.status == EffectStatus::Succeeded {
@@ -416,6 +453,11 @@ impl SchedulerRuntime {
                             }
                         }
 
+                        let persisted_artifacts = persisted_artifact_count(&completion.result);
+                        if persisted_artifacts > 0 {
+                            self.metrics.inc_by("artifacts.stored", persisted_artifacts);
+                        }
+
                         self.engine.deliver_effect_result(completion.result);
                     }
                 }
@@ -433,6 +475,14 @@ impl SchedulerRuntime {
         let stepped = self.engine.tick();
         debug!(stepped, "runtime tick complete");
         self.metrics.inc("scheduler.ticks");
+        for (supervisor_pid, child_id, strategy) in self.engine.take_supervisor_restarts() {
+            self.metrics.inc("supervisor.restarts");
+            self.event_bus.emit(RuntimeEvent::SupervisorRestart {
+                supervisor_pid,
+                child_id,
+                strategy,
+            });
+        }
         let expired = self.engine.take_pending_expired_count();
         if expired > 0 {
             self.metrics.inc_by("messages.expired", expired as u64);
@@ -515,98 +565,7 @@ impl SchedulerRuntime {
 
         // 7. Process outbound effects (budget gate -> reactor)
         for (pid, req) in effects {
-            // Check idempotency store before dispatch
-            if let Some(ref store) = self.idempotency_store {
-                if req.idempotency_key.is_some() {
-                    if let Ok(Some(cached)) = store.check(&req.effect_id) {
-                        self.engine.deliver_effect_result(cached);
-                        continue;
-                    }
-                }
-            }
-
-            self.event_bus.emit(RuntimeEvent::EffectRequested {
-                pid,
-                effect_id: req.effect_id.raw(),
-                kind: req.kind.clone(),
-            });
-
-            // Policy check
-            if let Some(ref policy) = self.policy {
-                let decision = policy.evaluate(&req.kind, None);
-                if let PolicyDecision::Deny(reason) = decision {
-                    self.event_bus.emit(RuntimeEvent::PolicyEvaluated {
-                        pid,
-                        effect_id: req.effect_id.raw(),
-                        kind: req.kind.clone(),
-                        decision: format!("Deny: {}", reason),
-                    });
-                    self.event_bus.emit(RuntimeEvent::EffectBlocked {
-                        pid,
-                        effect_id: req.effect_id.raw(),
-                        kind: req.kind.clone(),
-                        reason: reason.clone(),
-                    });
-                    warn!(
-                      pid = %pid,
-                      kind = ?req.kind,
-                      reason = %reason,
-                      "effect blocked by policy"
-                    );
-                    let result =
-                        EffectResult::failure(req.effect_id, format!("policy denied: {}", reason));
-                    self.metrics.inc("policy.blocked");
-                    self.engine.deliver_effect_result(result);
-                    continue;
-                }
-            }
-
-            if self.budget_enabled && self.should_block_effect(&req) {
-                self.event_bus.emit(RuntimeEvent::EffectBlocked {
-                    pid,
-                    effect_id: req.effect_id.raw(),
-                    kind: req.kind.clone(),
-                    reason: "budget exceeded".into(),
-                });
-                warn!(
-                  pid = %pid,
-                  kind = ?req.kind,
-                  "effect blocked by budget"
-                );
-                self.metrics.inc("budget.blocked");
-                let violation = BudgetViolation {
-                    pid,
-                    effect_kind: req.kind.clone(),
-                    reason: "budget exceeded".to_string(),
-                };
-                self.budget_violations.push(violation);
-                let result = EffectResult::failure(req.effect_id, "budget exceeded");
-                self.engine.deliver_effect_result(result);
-            } else {
-                self.event_bus.emit(RuntimeEvent::EffectDispatched {
-                    pid,
-                    effect_id: req.effect_id.raw(),
-                    kind: req.kind.clone(),
-                });
-                // Track compensatable effects
-                if let Some(ref comp) = req.compensation {
-                    self.pending_compensations
-                        .insert(req.effect_id.raw(), (pid, comp.clone()));
-                }
-                // Track artifact effect kinds for metric
-                // correlation on completion
-                match &req.kind {
-                    EffectKind::ObjectPut | EffectKind::ObjectFetch | EffectKind::ObjectDelete => {
-                        self.pending_artifact_kinds
-                            .insert(req.effect_id.raw(), req.kind.clone());
-                    }
-                    _ => {}
-                }
-                self.metrics.inc("effects.dispatched");
-                if let Some(ref reactor) = self.reactor {
-                    reactor.dispatch(pid, req);
-                }
-            }
+            self.dispatch_effect_request(pid, req);
         }
 
         // 8. Process rollback requests
@@ -683,6 +642,115 @@ impl SchedulerRuntime {
                 self.budget.usd_remaining <= 0.0 || self.budget.token_remaining == 0
             }
             _ => false, // Only gate LLM calls for v1
+        }
+    }
+
+    fn dispatch_effect_request(&mut self, pid: Pid, req: EffectRequest) {
+        if let Some(ref store) = self.idempotency_store {
+            if req.idempotency_key.is_some() {
+                if let Ok(Some(cached)) = store.check(&req.effect_id) {
+                    self.engine.deliver_effect_result(cached);
+                    return;
+                }
+            }
+        }
+
+        self.event_bus.emit(RuntimeEvent::EffectRequested {
+            pid,
+            effect_id: req.effect_id.raw(),
+            kind: req.kind.clone(),
+        });
+
+        if let Some(ref policy) = self.policy {
+            let decision = policy.evaluate(&req.kind, None);
+            if let PolicyDecision::Deny(reason) = decision {
+                self.event_bus.emit(RuntimeEvent::PolicyEvaluated {
+                    pid,
+                    effect_id: req.effect_id.raw(),
+                    kind: req.kind.clone(),
+                    decision: format!("Deny: {}", reason),
+                });
+                self.event_bus.emit(RuntimeEvent::EffectBlocked {
+                    pid,
+                    effect_id: req.effect_id.raw(),
+                    kind: req.kind.clone(),
+                    reason: reason.clone(),
+                });
+                warn!(
+                  pid = %pid,
+                  kind = ?req.kind,
+                  reason = %reason,
+                  "effect blocked by policy"
+                );
+                let result =
+                    EffectResult::failure(req.effect_id, format!("policy denied: {}", reason));
+                self.metrics.inc("policy.blocked");
+                self.engine.deliver_effect_result(result);
+                return;
+            }
+        }
+
+        if self.budget_enabled && self.should_block_effect(&req) {
+            if matches!(&req.kind, EffectKind::LlmCall) {
+                let limit = self
+                    .budget_gate
+                    .as_ref()
+                    .and_then(|gate| gate.token_limit())
+                    .unwrap_or(self.budget.token_remaining);
+                let tokens_used = if self.budget_gate.is_some() {
+                    limit
+                } else {
+                    limit.saturating_add(1)
+                };
+                self.event_bus.emit(RuntimeEvent::BudgetExhausted {
+                    pid,
+                    tokens_used,
+                    limit,
+                });
+            }
+            self.event_bus.emit(RuntimeEvent::EffectBlocked {
+                pid,
+                effect_id: req.effect_id.raw(),
+                kind: req.kind.clone(),
+                reason: "budget exceeded".into(),
+            });
+            warn!(
+              pid = %pid,
+              kind = ?req.kind,
+              "effect blocked by budget"
+            );
+            self.metrics.inc("budget.blocked");
+            self.budget_violations.push(BudgetViolation {
+                pid,
+                effect_kind: req.kind.clone(),
+                reason: "budget exceeded".to_string(),
+            });
+            self.engine
+                .deliver_effect_result(EffectResult::failure(req.effect_id, "budget exceeded"));
+            return;
+        }
+
+        self.event_bus.emit(RuntimeEvent::EffectDispatched {
+            pid,
+            effect_id: req.effect_id.raw(),
+            kind: req.kind.clone(),
+        });
+        self.pending_effect_kinds
+            .insert(req.effect_id.raw(), req.kind.clone());
+        if let Some(ref comp) = req.compensation {
+            self.pending_compensations
+                .insert(req.effect_id.raw(), (pid, comp.clone()));
+        }
+        match &req.kind {
+            EffectKind::ObjectPut | EffectKind::ObjectFetch | EffectKind::ObjectDelete => {
+                self.pending_artifact_kinds
+                    .insert(req.effect_id.raw(), req.kind.clone());
+            }
+            _ => {}
+        }
+        self.metrics.inc("effects.dispatched");
+        if let Some(ref reactor) = self.reactor {
+            reactor.dispatch(pid, req);
         }
     }
 
@@ -819,6 +887,22 @@ impl SchedulerRuntime {
         self.engine.whereis(name)
     }
 
+    pub fn replay_journal(&self, pid: Pid, since_id: i64) -> Result<Vec<JournalEntry>, String> {
+        self.turn_executor
+            .as_ref()
+            .ok_or_else(|| "durability is not enabled".to_string())?
+            .replay_journal(pid, since_id)
+    }
+
+    pub fn list_snapshots(&self, pid: Pid) -> Result<Vec<SnapshotInfo>, String> {
+        self.turn_executor
+            .as_ref()
+            .ok_or_else(|| "durability is not enabled".to_string())?
+            .snapshot_store()
+            .list(pid)
+            .map_err(|e| format!("snapshot list failed: {e}"))
+    }
+
     /// Mutable access to the engine.
     pub fn engine_mut(&mut self) -> &mut SchedulerEngine {
         &mut self.engine
@@ -842,18 +926,31 @@ impl SchedulerRuntime {
         );
 
         let recovered = coord.recover_process(pid, factory)?;
+        let has_pending_effects = !recovered.pending_effects.is_empty();
 
         // Re-insert recovered process into scheduler
-        self.engine.insert_process(recovered.entry);
+        self.engine.insert_process_with_state(
+            recovered.entry,
+            if has_pending_effects {
+                ProcessRuntimeState::WaitingEffect(recovered.pending_effects[0].effect_id)
+            } else {
+                ProcessRuntimeState::Ready
+            },
+        );
 
         // Re-schedule recovered timers
         for timer in recovered.timers {
             self.engine.schedule_timer(timer);
         }
 
-        // TODO: re-dispatch pending effects based on last_state
-        // (Pending/Dispatched/Retrying → reactor, Streaming → from scratch, Completed → skip)
-        // recovered.pending_effects carries PendingEffectRecovery with last_state
+        for pending in recovered.pending_effects {
+            self.engine.restore_pending_effect(
+                pid,
+                pending.request.clone(),
+                pending.last_state.clone(),
+            )?;
+            self.dispatch_effect_request(pid, pending.request);
+        }
 
         self.metrics.inc("processes.spawned");
         self.metrics
@@ -906,6 +1003,35 @@ mod tests {
                 _ => StepResult::Suspend(EffectRequest::new(
                     EffectKind::LlmCall,
                     serde_json::json!({"prompt": "hello"}),
+                )),
+            }
+        }
+        fn terminate(&mut self, _reason: &Reason) {}
+    }
+
+    struct SandboxArtifactCaller {
+        workspace: std::path::PathBuf,
+    }
+    impl StepBehavior for SandboxArtifactCaller {
+        fn init(&mut self, _cp: Option<Vec<u8>>) -> StepResult {
+            StepResult::Continue
+        }
+        fn handle(&mut self, msg: Envelope, _ctx: &mut TurnContext) -> StepResult {
+            match &msg.payload {
+                EnvelopePayload::Effect(_) => StepResult::Done(Reason::Normal),
+                _ => StepResult::Suspend(EffectRequest::new(
+                    EffectKind::SandboxExec,
+                    serde_json::json!({
+                      "command": "/bin/sh",
+                      "args": ["-c", "printf metric > out.txt"],
+                      "execution_class": "trusted",
+                      "workspace": {
+                        "host_path": self.workspace,
+                      },
+                      "artifacts": [
+                        { "path": "out.txt", "media_type": "text/plain" }
+                      ]
+                    }),
                 )),
             }
         }
@@ -1250,6 +1376,29 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_metrics_sandbox_persisted_artifacts_count_as_stored() {
+        use crate::durability::artifact_store::{ArtifactBackend, SqliteArtifactStore};
+
+        let workspace = std::env::temp_dir().join(format!(
+            "zeptort-runtime-artifact-metric-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let store: Arc<dyn ArtifactBackend> =
+            Arc::new(SqliteArtifactStore::open_in_memory().unwrap());
+        let mut rt = SchedulerRuntime::with_durability().with_artifact_store(store);
+        let pid = rt.spawn(Box::new(SandboxArtifactCaller { workspace }));
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick();
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        rt.tick();
+
+        assert_eq!(rt.metrics().counter("artifacts.stored"), 1);
+    }
+
+    #[test]
     fn test_runtime_recover_process() {
         struct Recoverable {
             state: String,
@@ -1297,6 +1446,44 @@ mod tests {
         let result = rt.recover_process(pid, &|| Box::new(Echo));
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("no turn executor"),);
+    }
+
+    #[test]
+    fn test_runtime_recover_process_redispatches_pending_effect() {
+        let db_path = std::env::temp_dir().join(format!(
+            "zeptort-runtime-recover-{}.db",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let db_path = db_path.to_string_lossy().into_owned();
+
+        let pid = {
+            let mut rt = SchedulerRuntime::with_durability_at(&db_path, None).unwrap();
+            let pid = rt.spawn(Box::new(LlmCaller));
+            rt.send(Envelope::text(pid, "go"));
+            rt.tick();
+            pid
+        };
+
+        let mut recovered = SchedulerRuntime::with_durability_at(&db_path, None).unwrap();
+        recovered
+            .recover_process(pid, &|| Box::new(LlmCaller))
+            .unwrap();
+        assert!(matches!(
+            recovered.process_state(pid),
+            Some(ProcessRuntimeState::WaitingEffect(_))
+        ));
+
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        recovered.tick();
+        recovered.tick();
+
+        let completed = recovered.take_completed();
+        assert_eq!(completed.len(), 1);
+
+        let _ = std::fs::remove_file(&db_path);
     }
 
     // ── Phase 2.5 gate tests ─────────────────────────────
@@ -1633,6 +1820,65 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_event_bus_effect_completed() {
+        let mut rt = SchedulerRuntime::with_durability();
+        let pid = rt.spawn(Box::new(LlmCaller));
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick();
+
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        rt.tick();
+
+        let events = rt.drain_events();
+        assert!(
+            events.iter().any(|(_, e)| matches!(
+                e,
+                crate::kernel::event_bus::RuntimeEvent::EffectCompleted { status, .. }
+                    if status == "Succeeded"
+            )),
+            "should have EffectCompleted event"
+        );
+    }
+
+    #[test]
+    fn test_runtime_event_bus_supervisor_restart() {
+        use crate::core::supervisor::{BackoffPolicy, RestartStrategy, SupervisorSpec};
+        use crate::kernel::supervisor_behavior::SupervisorBehavior;
+
+        let mut rt = SchedulerRuntime::new();
+        let child_pid = Pid::from_raw(77);
+        let mut supervisor = SupervisorBehavior::new(SupervisorSpec {
+            max_restarts: 5,
+            restart_window_ms: 10_000,
+            backoff: BackoffPolicy::Immediate,
+            strategy: crate::core::supervisor::SupervisionStrategy::OneForOne,
+        });
+        supervisor.register_child("worker-1".into(), child_pid, RestartStrategy::Permanent);
+        let supervisor_pid = rt.spawn(Box::new(supervisor));
+
+        rt.send(Envelope::signal(
+            supervisor_pid,
+            crate::core::message::Signal::ChildExited {
+                child_pid,
+                reason: Reason::Custom("crash".into()),
+            },
+        ));
+        rt.tick();
+
+        let events = rt.drain_events();
+        assert!(events.iter().any(|(_, e)| matches!(
+            e,
+            crate::kernel::event_bus::RuntimeEvent::SupervisorRestart {
+                supervisor_pid: event_pid,
+                child_id,
+                strategy,
+            } if *event_pid == supervisor_pid
+                && child_id == "worker-1"
+                && strategy == "one_for_one"
+        )));
+    }
+
+    #[test]
     fn test_runtime_event_bus_policy_blocked() {
         use crate::control::policy::{PolicyDecision, PolicyEngine, PolicyRule};
 
@@ -1663,6 +1909,30 @@ mod tests {
                 crate::kernel::event_bus::RuntimeEvent::EffectBlocked { .. }
             )),
             "should have EffectBlocked event"
+        );
+    }
+
+    #[test]
+    fn test_runtime_event_bus_budget_exhausted() {
+        let budget = BudgetState {
+            usd_remaining: 0.0,
+            token_remaining: 0,
+        };
+        let mut rt = SchedulerRuntime::new().with_budget(budget);
+        let pid = rt.spawn(Box::new(LlmCaller));
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick();
+
+        let events = rt.drain_events();
+        assert!(
+            events.iter().any(|(_, e)| matches!(
+                e,
+                crate::kernel::event_bus::RuntimeEvent::BudgetExhausted {
+                    pid: event_pid,
+                    ..
+                } if *event_pid == pid
+            )),
+            "should have BudgetExhausted event"
         );
     }
 

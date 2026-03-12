@@ -9,9 +9,9 @@ pub enum BackoffPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SupervisionStrategy {
-  OneForOne,
-  OneForAll,
-  RestForOne,
+    OneForOne,
+    OneForAll,
+    RestForOne,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,10 +23,10 @@ pub enum RestartStrategy {
 
 #[derive(Debug, Clone)]
 pub struct SupervisorSpec {
-  pub max_restarts: u32,
-  pub restart_window_ms: u64,
-  pub backoff: BackoffPolicy,
-  pub strategy: SupervisionStrategy,
+    pub max_restarts: u32,
+    pub restart_window_ms: u64,
+    pub backoff: BackoffPolicy,
+    pub strategy: SupervisionStrategy,
 }
 
 impl Default for SupervisorSpec {
@@ -130,10 +130,7 @@ mod tests {
     #[test]
     fn test_supervision_strategy_default_one_for_one() {
         let spec = SupervisorSpec::default();
-        assert_eq!(
-            spec.strategy,
-            SupervisionStrategy::OneForOne
-        );
+        assert_eq!(spec.strategy, SupervisionStrategy::OneForOne);
     }
 
     #[test]

@@ -1,13 +1,11 @@
 //! Phase 2 gate tests: verify timer, supervision, and effect hardening.
 
 use zeptort::core::behavior::StepBehavior;
-use zeptort::core::effect::{
-    CompensationSpec, EffectId, EffectKind, EffectResult, EffectStatus,
-};
+use zeptort::core::effect::{CompensationSpec, EffectId, EffectKind, EffectResult, EffectStatus};
 use zeptort::core::message::{Envelope, Signal};
 use zeptort::core::step_result::StepResult;
 use zeptort::core::supervisor::{
-  BackoffPolicy, RestartStrategy, SupervisionStrategy, SupervisorSpec,
+    BackoffPolicy, RestartStrategy, SupervisionStrategy, SupervisorSpec,
 };
 use zeptort::core::timer::{TimerKind, TimerSpec};
 use zeptort::core::turn_context::TurnContext;

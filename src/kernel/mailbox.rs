@@ -32,10 +32,7 @@ fn is_expired(env: &Envelope, now_ms: u64) -> bool {
 
 /// Pop first non-expired message from a lane.
 /// Returns (envelope_or_none, number_of_expired_discarded).
-fn pop_lane_alive(
-    lane: &mut VecDeque<Envelope>,
-    now_ms: u64,
-) -> (Option<Envelope>, usize) {
+fn pop_lane_alive(lane: &mut VecDeque<Envelope>, now_ms: u64) -> (Option<Envelope>, usize) {
     let mut expired = 0;
     loop {
         match lane.front() {
@@ -63,9 +60,7 @@ fn scan_lane_for_tag(
     let expired = before - lane.len();
 
     // Find first matching tag
-    if let Some(idx) =
-        lane.iter().position(|env| env.tag.as_deref() == Some(tag))
-    {
+    if let Some(idx) = lane.iter().position(|env| env.tag.as_deref() == Some(tag)) {
         (lane.remove(idx), expired)
     } else {
         (None, expired)
@@ -130,8 +125,7 @@ impl MultiLaneMailbox {
         // Fairness check
         if self.high_priority_streak >= self.fairness_window {
             self.high_priority_streak = 0;
-            let (result, exp) =
-                pop_lane_alive(&mut self.background, now_ms);
+            let (result, exp) = pop_lane_alive(&mut self.background, now_ms);
             self.expired_count += exp;
             if result.is_some() {
                 return result;
@@ -139,8 +133,7 @@ impl MultiLaneMailbox {
         }
 
         // Supervisor
-        let (result, exp) =
-            pop_lane_alive(&mut self.supervisor, now_ms);
+        let (result, exp) = pop_lane_alive(&mut self.supervisor, now_ms);
         self.expired_count += exp;
         if let Some(env) = result {
             self.high_priority_streak += 1;
@@ -148,8 +141,7 @@ impl MultiLaneMailbox {
         }
 
         // Effect results
-        let (result, exp) =
-            pop_lane_alive(&mut self.effect, now_ms);
+        let (result, exp) = pop_lane_alive(&mut self.effect, now_ms);
         self.expired_count += exp;
         if let Some(env) = result {
             self.high_priority_streak += 1;
@@ -157,8 +149,7 @@ impl MultiLaneMailbox {
         }
 
         // User messages
-        let (result, exp) =
-            pop_lane_alive(&mut self.user, now_ms);
+        let (result, exp) = pop_lane_alive(&mut self.user, now_ms);
         self.expired_count += exp;
         if let Some(env) = result {
             self.high_priority_streak = 0;
@@ -166,8 +157,7 @@ impl MultiLaneMailbox {
         }
 
         // Background
-        let (result, exp) =
-            pop_lane_alive(&mut self.background, now_ms);
+        let (result, exp) = pop_lane_alive(&mut self.background, now_ms);
         self.expired_count += exp;
         if let Some(env) = result {
             self.high_priority_streak = 0;
@@ -189,42 +179,33 @@ impl MultiLaneMailbox {
     /// Scans lanes in priority order (control > supervisor > effect > user > background).
     /// Non-matching and untagged messages stay in place.
     /// Expired messages encountered during scan are discarded and counted.
-    pub fn pop_matching(
-        &mut self,
-        now_ms: u64,
-        tag: &str,
-    ) -> Option<Envelope> {
+    pub fn pop_matching(&mut self, now_ms: u64, tag: &str) -> Option<Envelope> {
         // Scan each lane sequentially to avoid overlapping &mut borrows
-        let (result, exp) =
-            scan_lane_for_tag(&mut self.control, now_ms, tag);
+        let (result, exp) = scan_lane_for_tag(&mut self.control, now_ms, tag);
         self.expired_count += exp;
         if result.is_some() {
             return result;
         }
 
-        let (result, exp) =
-            scan_lane_for_tag(&mut self.supervisor, now_ms, tag);
+        let (result, exp) = scan_lane_for_tag(&mut self.supervisor, now_ms, tag);
         self.expired_count += exp;
         if result.is_some() {
             return result;
         }
 
-        let (result, exp) =
-            scan_lane_for_tag(&mut self.effect, now_ms, tag);
+        let (result, exp) = scan_lane_for_tag(&mut self.effect, now_ms, tag);
         self.expired_count += exp;
         if result.is_some() {
             return result;
         }
 
-        let (result, exp) =
-            scan_lane_for_tag(&mut self.user, now_ms, tag);
+        let (result, exp) = scan_lane_for_tag(&mut self.user, now_ms, tag);
         self.expired_count += exp;
         if result.is_some() {
             return result;
         }
 
-        let (result, exp) =
-            scan_lane_for_tag(&mut self.background, now_ms, tag);
+        let (result, exp) = scan_lane_for_tag(&mut self.background, now_ms, tag);
         self.expired_count += exp;
         result
     }
@@ -232,8 +213,7 @@ impl MultiLaneMailbox {
     /// Pop the next non-expired message from the control lane only.
     /// Used by step() to ensure signals bypass tag filtering.
     pub fn pop_control(&mut self, now_ms: u64) -> Option<Envelope> {
-        let (result, exp) =
-            pop_lane_alive(&mut self.control, now_ms);
+        let (result, exp) = pop_lane_alive(&mut self.control, now_ms);
         self.expired_count += exp;
         result
     }
@@ -242,10 +222,7 @@ impl MultiLaneMailbox {
     /// Returns the number of messages removed. Also feeds
     /// expired_count.
     pub fn reap_expired(&mut self, now_ms: u64) -> usize {
-        fn reap_lane(
-            lane: &mut VecDeque<Envelope>,
-            now_ms: u64,
-        ) -> usize {
+        fn reap_lane(lane: &mut VecDeque<Envelope>, now_ms: u64) -> usize {
             let before = lane.len();
             lane.retain(|env| !is_expired(env, now_ms));
             before - lane.len()
@@ -337,10 +314,7 @@ mod tests {
     fn test_mailbox_effect_before_user() {
         let mut mb = MultiLaneMailbox::new();
         mb.push(Envelope::text(to(), "user msg"));
-        let result = EffectResult::success(
-            EffectId::new(),
-            serde_json::json!("ok"),
-        );
+        let result = EffectResult::success(EffectId::new(), serde_json::json!("ok"));
         mb.push(Envelope::effect_result(to(), result));
 
         let first = mb.pop(0).unwrap();
@@ -359,9 +333,7 @@ mod tests {
 
         for expected in ["first", "second", "third"] {
             let env = mb.pop(0).unwrap();
-            if let EnvelopePayload::User(crate::core::message::Payload::Text(s)) =
-                &env.payload
-            {
+            if let EnvelopePayload::User(crate::core::message::Payload::Text(s)) = &env.payload {
                 assert_eq!(s, expected);
             } else {
                 panic!("expected text payload");
@@ -393,10 +365,7 @@ mod tests {
 
         // Add 4 effect results
         for _ in 0..4 {
-            let result = EffectResult::success(
-                EffectId::new(),
-                serde_json::json!("ok"),
-            );
+            let result = EffectResult::success(EffectId::new(), serde_json::json!("ok"));
             mb.push(Envelope::effect_result(to(), result));
         }
 
@@ -479,9 +448,7 @@ mod tests {
         let env = mb.pop(u64::MAX).unwrap();
         assert!(matches!(
             env.payload,
-            EnvelopePayload::User(
-                crate::core::message::Payload::Text(_)
-            )
+            EnvelopePayload::User(crate::core::message::Payload::Text(_))
         ));
     }
 
@@ -503,10 +470,7 @@ mod tests {
         mb.push(expired);
         mb.push(Envelope::text(to(), "fresh"));
         let env = mb.pop(200).unwrap();
-        if let EnvelopePayload::User(
-            crate::core::message::Payload::Text(s),
-        ) = &env.payload
-        {
+        if let EnvelopePayload::User(crate::core::message::Payload::Text(s)) = &env.payload {
             assert_eq!(s, "fresh");
         } else {
             panic!("expected text");
@@ -612,10 +576,7 @@ mod tests {
         mb.push(Envelope::text(to(), "fresh").with_tag("target"));
 
         let env = mb.pop_matching(200, "target").unwrap();
-        if let EnvelopePayload::User(
-            crate::core::message::Payload::Text(s),
-        ) = &env.payload
-        {
+        if let EnvelopePayload::User(crate::core::message::Payload::Text(s)) = &env.payload {
             assert_eq!(s, "fresh");
         } else {
             panic!("expected text");

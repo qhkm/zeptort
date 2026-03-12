@@ -11,7 +11,10 @@ fn gate_v3_budget_blocks_exhausted_agent() {
     let gate = BudgetGate::new(Some(1000), Some(5000));
 
     // Precheck with 500 tokens should pass (0 + 500 <= 1000)
-    assert!(gate.precheck(500), "precheck(500) should pass on fresh gate");
+    assert!(
+        gate.precheck(500),
+        "precheck(500) should pass on fresh gate"
+    );
 
     // Commit 800 tokens, 3000 cost
     gate.commit(800, 3000);
@@ -154,9 +157,7 @@ async fn gate_v3_full_pipeline_simulation() {
     assert_eq!(admission.len(), 1);
 
     // 3. Dequeue it
-    let request = admission
-        .dequeue()
-        .expect("should dequeue the request");
+    let request = admission.dequeue().expect("should dequeue the request");
     assert_eq!(request.data, "llm-request-1");
     assert_eq!(request.priority, Priority::Normal);
     assert!(admission.is_empty());

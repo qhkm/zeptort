@@ -71,7 +71,8 @@ impl ProviderGate {
         }
 
         // Deduct TPM budget
-        self.tpm_budget.fetch_sub(estimated_tokens, Ordering::Relaxed);
+        self.tpm_budget
+            .fetch_sub(estimated_tokens, Ordering::Relaxed);
 
         // Increment in-flight
         self.in_flight.fetch_add(1, Ordering::Relaxed);

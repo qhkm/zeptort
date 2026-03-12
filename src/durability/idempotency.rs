@@ -32,13 +32,10 @@ impl IdempotencyStore {
         Ok(())
     }
 
-    pub fn check(
-        &self,
-        effect_id: &EffectId,
-    ) -> SqlResult<Option<EffectResult>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT result_json FROM idempotency WHERE effect_id = ?1",
-        )?;
+    pub fn check(&self, effect_id: &EffectId) -> SqlResult<Option<EffectResult>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT result_json FROM idempotency WHERE effect_id = ?1")?;
         let key = format!("{}", effect_id);
         let mut rows = stmt.query_map(params![key], |row| {
             let json: String = row.get(0)?;
@@ -47,12 +44,8 @@ impl IdempotencyStore {
 
         match rows.next() {
             Some(Ok(json)) => {
-                let result: EffectResult =
-                    serde_json::from_str(&json).map_err(|e| {
-                        rusqlite::Error::ToSqlConversionFailure(
-                            Box::new(e),
-                        )
-                    })?;
+                let result: EffectResult = serde_json::from_str(&json)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
                 Ok(Some(result))
             }
             Some(Err(e)) => Err(e),
@@ -60,15 +53,10 @@ impl IdempotencyStore {
         }
     }
 
-    pub fn record(
-        &self,
-        effect_id: &EffectId,
-        result: &EffectResult,
-    ) -> SqlResult<()> {
+    pub fn record(&self, effect_id: &EffectId, result: &EffectResult) -> SqlResult<()> {
         let key = format!("{}", effect_id);
-        let json = serde_json::to_string(result).map_err(|e| {
-            rusqlite::Error::ToSqlConversionFailure(Box::new(e))
-        })?;
+        let json = serde_json::to_string(result)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -82,10 +70,7 @@ impl IdempotencyStore {
         Ok(())
     }
 
-    pub fn expire_before(
-        &self,
-        timestamp_ms: u64,
-    ) -> SqlResult<usize> {
+    pub fn expire_before(&self, timestamp_ms: u64) -> SqlResult<usize> {
         self.conn.execute(
             "DELETE FROM idempotency WHERE created_at < ?1",
             params![timestamp_ms as i64],
@@ -93,11 +78,8 @@ impl IdempotencyStore {
     }
 
     pub fn count(&self) -> SqlResult<i64> {
-        self.conn.query_row(
-            "SELECT COUNT(*) FROM idempotency",
-            [],
-            |row| row.get(0),
-        )
+        self.conn
+            .query_row("SELECT COUNT(*) FROM idempotency", [], |row| row.get(0))
     }
 }
 
@@ -117,8 +99,7 @@ mod tests {
     fn test_idempotency_record_and_check() {
         let store = IdempotencyStore::open_in_memory().unwrap();
         let id = EffectId::new();
-        let result =
-            EffectResult::success(id, serde_json::json!("ok"));
+        let result = EffectResult::success(id, serde_json::json!("ok"));
         store.record(&id, &result).unwrap();
 
         let cached = store.check(&id).unwrap().unwrap();
@@ -130,8 +111,7 @@ mod tests {
     fn test_idempotency_expire() {
         let store = IdempotencyStore::open_in_memory().unwrap();
         let id = EffectId::new();
-        let result =
-            EffectResult::success(id, serde_json::json!("ok"));
+        let result = EffectResult::success(id, serde_json::json!("ok"));
         store.record(&id, &result).unwrap();
         assert_eq!(store.count().unwrap(), 1);
 
@@ -163,13 +143,7 @@ mod tests {
         for _ in 0..3 {
             let id = EffectId::new();
             store
-                .record(
-                    &id,
-                    &EffectResult::success(
-                        id,
-                        serde_json::json!("ok"),
-                    ),
-                )
+                .record(&id, &EffectResult::success(id, serde_json::json!("ok")))
                 .unwrap();
         }
         assert_eq!(store.count().unwrap(), 3);

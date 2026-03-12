@@ -1,6 +1,9 @@
 //! Daemon smoke tests: config parsing + HTTP endpoint integration tests.
 
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -9,23 +12,38 @@ use tower::ServiceExt;
 
 use zeptort::daemon::config::DaemonConfig;
 use zeptort::daemon::server::{build_router, AppState};
+use zeptort::daemon::state::ManagedAgentState;
 use zeptort::kernel::approval_store::ApprovalStore;
 use zeptort::kernel::runtime::SchedulerRuntime;
 
 fn setup_test_state() -> AppState {
+    let (mcp_events, _) = tokio::sync::broadcast::channel(128);
     AppState {
         runtime: Arc::new(Mutex::new(SchedulerRuntime::new())),
         approval_store: ApprovalStore::new(),
+        managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+        mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+        mcp_events,
+        mcp_event_seq: Arc::new(AtomicU64::new(1)),
+        mcp_event_log: Arc::new(StdMutex::new(VecDeque::new())),
+        bearer_token: None,
     }
 }
 
 fn setup_durable_test_state() -> AppState {
     let approval_store = ApprovalStore::new();
+    let (mcp_events, _) = tokio::sync::broadcast::channel(128);
     AppState {
         runtime: Arc::new(Mutex::new(SchedulerRuntime::with_durability_and_approval(
             approval_store.clone(),
         ))),
         approval_store,
+        managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+        mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
+        mcp_events,
+        mcp_event_seq: Arc::new(AtomicU64::new(1)),
+        mcp_event_log: Arc::new(StdMutex::new(VecDeque::new())),
+        bearer_token: None,
     }
 }
 
@@ -402,12 +420,14 @@ impl zeptort::core::behavior::StepBehavior for TestApprovalAgent {
     ) -> zeptort::core::step_result::StepResult {
         match msg.payload {
             zeptort::core::message::EnvelopePayload::User(_) => {
-                zeptort::core::step_result::StepResult::Suspend(zeptort::core::effect::EffectRequest::new(
-                    zeptort::core::effect::EffectKind::HumanApproval,
-                    serde_json::json!({
-                        "description": "approve deploy"
-                    }),
-                ))
+                zeptort::core::step_result::StepResult::Suspend(
+                    zeptort::core::effect::EffectRequest::new(
+                        zeptort::core::effect::EffectKind::HumanApproval,
+                        serde_json::json!({
+                            "description": "approve deploy"
+                        }),
+                    ),
+                )
             }
             zeptort::core::message::EnvelopePayload::Effect(_) => {
                 zeptort::core::step_result::StepResult::Done(zeptort::error::Reason::Normal)
@@ -462,9 +482,13 @@ async fn test_spawn_pipeline_agent() {
     {
         let mut rt = state.runtime.lock().await;
         let first = rt.spawn(Box::new(TestEchoAgent));
-        rt.engine_mut().register_name("first".into(), first).unwrap();
+        rt.engine_mut()
+            .register_name("first".into(), first)
+            .unwrap();
         let second = rt.spawn(Box::new(TestEchoAgent));
-        rt.engine_mut().register_name("second".into(), second).unwrap();
+        rt.engine_mut()
+            .register_name("second".into(), second)
+            .unwrap();
     }
 
     let app = build_router(state.clone());

@@ -35,10 +35,7 @@ mod tests {
 
     #[test]
     fn test_step_result_suspend_effect() {
-        let req = EffectRequest::new(
-            EffectKind::LlmCall,
-            serde_json::json!({"prompt": "test"}),
-        );
+        let req = EffectRequest::new(EffectKind::LlmCall, serde_json::json!({"prompt": "test"}));
         let effect_id = req.effect_id;
         let r = StepResult::Suspend(req);
         match r {

@@ -167,7 +167,7 @@ curl localhost:9090/processes     # list running agents
 curl -X POST localhost:9090/processes/1/send -d '{"text": "research quantum computing"}'
 ```
 
-Built-in agent types: `llm`, `http_webhook`, `cron`, `pipeline`. REST control plane included, plus MCP-style JSON-RPC at `POST /mcp`, and sessioned SSE discovery at `GET /mcp/sse` with message posting to the advertised `/mcp/messages?session_id=...` endpoint.
+Built-in agent types: `llm`, `http_webhook`, `cron`, `pipeline`. REST control plane included, plus MCP-style JSON-RPC at `POST /mcp`, and sessioned SSE discovery at `GET /mcp/sse` with message posting to the advertised `/mcp/messages?session_id=...` endpoint. The initial SSE bootstrap also advertises notification methods, the `notifications/list` schema-discovery method, and `session_meta` with the idle timeout and reconnect/heartbeat hints. MCP sessions are expired after 90 seconds of message inactivity, so clients should keep using the session-bound message endpoint for requests or `ping` heartbeats. Reconnecting clients can send `Last-Event-ID` to replay retained notification frames; if they are too far behind, the stream emits `resync_required` before the fresh bootstrap. If a session is stale, the JSON-RPC error now includes reconnect metadata in `error.data`. The SSE stream carries daemon/runtime notifications for process, effect, policy, supervisor, budget, and config changes.
 
 ### Option 2: Rust library (full control)
 

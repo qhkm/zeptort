@@ -54,63 +54,55 @@ pub enum EffectKind {
 /// Backoff strategy for effect retries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BackoffKind {
-  Fixed(u64),
-  Exponential { base_ms: u64, max_ms: u64 },
-  ExponentialJitter { base_ms: u64, max_ms: u64 },
+    Fixed(u64),
+    Exponential { base_ms: u64, max_ms: u64 },
+    ExponentialJitter { base_ms: u64, max_ms: u64 },
 }
 
 impl BackoffKind {
-  pub fn delay_ms(&self, attempt: u32) -> u64 {
-    match self {
-      BackoffKind::Fixed(ms) => *ms,
-      BackoffKind::Exponential {
-        base_ms,
-        max_ms,
-      } => {
-        let delay = base_ms
-          .saturating_mul(1u64 << attempt.min(30));
-        delay.min(*max_ms)
-      }
-      BackoffKind::ExponentialJitter {
-        base_ms,
-        max_ms,
-      } => {
-        let base_delay = base_ms
-          .saturating_mul(1u64 << attempt.min(30));
-        let capped = base_delay.min(*max_ms);
-        let jitter = (attempt as u64 * 37) % base_ms;
-        capped.saturating_add(jitter).min(*max_ms)
-      }
+    pub fn delay_ms(&self, attempt: u32) -> u64 {
+        match self {
+            BackoffKind::Fixed(ms) => *ms,
+            BackoffKind::Exponential { base_ms, max_ms } => {
+                let delay = base_ms.saturating_mul(1u64 << attempt.min(30));
+                delay.min(*max_ms)
+            }
+            BackoffKind::ExponentialJitter { base_ms, max_ms } => {
+                let base_delay = base_ms.saturating_mul(1u64 << attempt.min(30));
+                let capped = base_delay.min(*max_ms);
+                let jitter = (attempt as u64 * 37) % base_ms;
+                capped.saturating_add(jitter).min(*max_ms)
+            }
+        }
     }
-  }
 }
 
 /// Retry policy for effects.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RetryPolicy {
-  pub max_attempts: u32,
-  pub backoff: BackoffKind,
-  pub retry_on: Vec<String>,
+    pub max_attempts: u32,
+    pub backoff: BackoffKind,
+    pub retry_on: Vec<String>,
 }
 
 impl Default for RetryPolicy {
-  fn default() -> Self {
-    Self {
-      max_attempts: 3,
-      backoff: BackoffKind::Exponential {
-        base_ms: 500,
-        max_ms: 30_000,
-      },
-      retry_on: Vec::new(),
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            backoff: BackoffKind::Exponential {
+                base_ms: 500,
+                max_ms: 30_000,
+            },
+            retry_on: Vec::new(),
+        }
     }
-  }
 }
 
 /// Describes how to undo/compensate a completed effect.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompensationSpec {
-  pub undo_kind: EffectKind,
-  pub undo_input: serde_json::Value,
+    pub undo_kind: EffectKind,
+    pub undo_input: serde_json::Value,
 }
 
 /// A process emits this to request a side effect.
@@ -149,10 +141,7 @@ impl EffectRequest {
         self
     }
 
-    pub fn with_compensation(
-        mut self,
-        spec: CompensationSpec,
-    ) -> Self {
+    pub fn with_compensation(mut self, spec: CompensationSpec) -> Self {
         self.compensation = Some(spec);
         self
     }
@@ -170,9 +159,7 @@ pub enum EffectStatus {
 }
 
 /// Lifecycle state of an in-flight effect.
-#[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize,
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum EffectState {
     /// Queued in scheduler, not yet sent to reactor.
     Pending,
@@ -244,12 +231,9 @@ mod tests {
 
     #[test]
     fn test_effect_request_builder() {
-        let req = EffectRequest::new(
-            EffectKind::LlmCall,
-            serde_json::json!({"prompt": "hello"}),
-        )
-        .with_timeout(Duration::from_secs(30))
-        .with_idempotency_key("call-123");
+        let req = EffectRequest::new(EffectKind::LlmCall, serde_json::json!({"prompt": "hello"}))
+            .with_timeout(Duration::from_secs(30))
+            .with_idempotency_key("call-123");
 
         assert_eq!(req.kind, EffectKind::LlmCall);
         assert_eq!(req.timeout, Duration::from_secs(30));
@@ -363,19 +347,15 @@ mod tests {
 
     #[test]
     fn test_effect_state_streaming() {
-        let s = EffectState::Streaming {
-            chunks_received: 3,
-        };
+        let s = EffectState::Streaming { chunks_received: 3 };
         assert!(!s.is_terminal());
     }
 
     #[test]
     fn test_effect_state_completed_is_terminal() {
-        let s =
-            EffectState::Completed(EffectStatus::Succeeded);
+        let s = EffectState::Completed(EffectStatus::Succeeded);
         assert!(s.is_terminal());
-        let s2 =
-            EffectState::Completed(EffectStatus::Failed);
+        let s2 = EffectState::Completed(EffectStatus::Failed);
         assert!(s2.is_terminal());
     }
 
@@ -386,8 +366,7 @@ mod tests {
             next_at_ms: 2000,
         };
         let json = serde_json::to_string(&s).unwrap();
-        let deser: EffectState =
-            serde_json::from_str(&json).unwrap();
+        let deser: EffectState = serde_json::from_str(&json).unwrap();
         assert_eq!(deser, s);
     }
 

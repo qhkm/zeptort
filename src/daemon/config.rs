@@ -1,22 +1,24 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use serde::Deserialize;
 
 /// Top-level config file structure.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub struct DaemonConfig {
     pub daemon: DaemonSection,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq)]
 pub struct DaemonSection {
     pub bind: String,
     #[serde(default = "default_db_path")]
     pub db_path: String,
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    pub auth: Option<DaemonAuthConfig>,
 }
 
 fn default_db_path() -> String {
@@ -25,6 +27,11 @@ fn default_db_path() -> String {
 
 fn default_log_level() -> String {
     "info".into()
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct DaemonAuthConfig {
+    pub bearer_token: String,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Clone)]
@@ -36,7 +43,21 @@ pub enum AgentType {
     Pipeline,
 }
 
-#[derive(Debug, Deserialize)]
+impl FromStr for AgentType {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "llm" => Ok(Self::Llm),
+            "http_webhook" => Ok(Self::HttpWebhook),
+            "cron" => Ok(Self::Cron),
+            "pipeline" => Ok(Self::Pipeline),
+            other => Err(format!("unsupported agent type: '{other}'")),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct AgentConfig {
     pub name: String,
     #[serde(rename = "type")]
@@ -62,13 +83,13 @@ pub struct AgentConfig {
     pub supervision: Option<SupervisionConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct BudgetConfig {
     pub token_limit: Option<u64>,
     pub cost_limit_usd: Option<f64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Clone, PartialEq)]
 pub struct SupervisionConfig {
     #[serde(default = "default_max_restarts")]
     pub max_restarts: u32,
@@ -129,6 +150,12 @@ impl AgentConfig {
 impl DaemonConfig {
     /// Validate the full config — all agents, no duplicate names.
     pub fn validate(&self) -> Result<(), String> {
+        if let Some(auth) = &self.daemon.auth {
+            if auth.bearer_token.trim().is_empty() {
+                return Err("daemon auth bearer_token cannot be empty".into());
+            }
+        }
+
         let mut names = std::collections::HashSet::new();
         for agent in &self.agents {
             if !names.insert(&agent.name) {
@@ -183,7 +210,28 @@ bind = "127.0.0.1:9090"
         assert_eq!(config.daemon.bind, "127.0.0.1:9090");
         assert_eq!(config.daemon.db_path, "./zeptort.db");
         assert_eq!(config.daemon.log_level, "info");
+        assert!(config.daemon.auth.is_none());
         assert!(config.agents.is_empty());
+    }
+
+    #[test]
+    fn test_parse_daemon_auth() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[daemon.auth]
+bearer_token = "secret-token"
+"#;
+        let config = DaemonConfig::from_toml(toml_str).unwrap();
+        assert_eq!(
+            config
+                .daemon
+                .auth
+                .as_ref()
+                .map(|auth| auth.bearer_token.as_str()),
+            Some("secret-token")
+        );
     }
 
     #[test]
@@ -323,5 +371,20 @@ steps = ["researcher", "notifier"]
         };
         let err = config.validate().unwrap_err();
         assert!(err.contains("url"));
+    }
+
+    #[test]
+    fn test_validate_rejects_empty_bearer_token() {
+        let err = DaemonConfig::from_toml(
+            r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[daemon.auth]
+bearer_token = "   "
+"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("bearer_token"));
     }
 }

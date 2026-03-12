@@ -88,29 +88,14 @@ impl<T> AdmissionController<T> {
         self.round_counter = self.round_counter.wrapping_add(1);
 
         match cycle {
-            0..=3 => self.try_dequeue_order(&[
-                Priority::High,
-                Priority::Normal,
-                Priority::Low,
-            ]),
-            4..=5 => self.try_dequeue_order(&[
-                Priority::Normal,
-                Priority::High,
-                Priority::Low,
-            ]),
-            6 => self.try_dequeue_order(&[
-                Priority::Low,
-                Priority::Normal,
-                Priority::High,
-            ]),
+            0..=3 => self.try_dequeue_order(&[Priority::High, Priority::Normal, Priority::Low]),
+            4..=5 => self.try_dequeue_order(&[Priority::Normal, Priority::High, Priority::Low]),
+            6 => self.try_dequeue_order(&[Priority::Low, Priority::Normal, Priority::High]),
             _ => unreachable!(),
         }
     }
 
-    fn try_dequeue_order(
-        &mut self,
-        order: &[Priority],
-    ) -> Option<AdmissionRequest<T>> {
+    fn try_dequeue_order(&mut self, order: &[Priority]) -> Option<AdmissionRequest<T>> {
         for &p in order {
             let queue = match p {
                 Priority::High => &mut self.high,
@@ -172,12 +157,12 @@ mod tests {
             priorities.push(req.priority);
         }
 
-        let high_count =
-            priorities.iter().filter(|&&p| p == Priority::High).count();
-        let normal_count =
-            priorities.iter().filter(|&&p| p == Priority::Normal).count();
-        let low_count =
-            priorities.iter().filter(|&&p| p == Priority::Low).count();
+        let high_count = priorities.iter().filter(|&&p| p == Priority::High).count();
+        let normal_count = priorities
+            .iter()
+            .filter(|&&p| p == Priority::Normal)
+            .count();
+        let low_count = priorities.iter().filter(|&&p| p == Priority::Low).count();
 
         assert_eq!(high_count, 4);
         assert_eq!(normal_count, 2);
@@ -205,8 +190,7 @@ mod tests {
 
     #[test]
     fn test_starvation_prevention() {
-        let mut ac = AdmissionController::new()
-            .with_promotion_threshold(Duration::from_millis(0));
+        let mut ac = AdmissionController::new().with_promotion_threshold(Duration::from_millis(0));
 
         ac.enqueue("low-1", Priority::Low);
 
