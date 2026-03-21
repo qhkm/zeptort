@@ -20,9 +20,9 @@ use zeptort::{
     effects::config::ProviderConfig,
     kernel::{
         approval_store::ApprovalStore,
+        event_bus::RuntimeEvent,
         runtime::SchedulerRuntime,
     },
-    pid::Pid,
 };
 
 /// Phase 1 end-to-end test that sends 10 real support tickets through the
@@ -86,22 +86,39 @@ fn test_triage_pipeline_end_to_end() {
     rt.send(Envelope::text(coord, tickets.to_string()));
 
     // Tick loop — up to 1000 ticks with 200 ms sleep between each.
-    // Real LLM calls complete asynchronously via the reactor; each tick
-    // drains reactor completions and drives the scheduler.
-    // For each tick, auto-approve any pending human approvals so critical
-    // tickets are not blocked waiting for a human operator.
     let mut coordinator_done = false;
+    let start = std::time::Instant::now();
     for tick_n in 0..1000 {
         std::thread::sleep(std::time::Duration::from_millis(200));
-        rt.tick();
+        let stepped = rt.tick();
+
+        // Log runtime events (effect dispatched/completed, process exits)
+        let events = rt.drain_events();
+        for (_seq, event) in &events {
+            match event {
+                RuntimeEvent::EffectDispatched { pid, kind, .. } => {
+                    eprintln!("[tick {tick_n}] effect dispatched: pid={pid} kind={kind:?}");
+                }
+                RuntimeEvent::EffectCompleted { pid, kind, status, .. } => {
+                    eprintln!("[tick {tick_n}] effect completed: pid={pid} kind={kind:?} status={status}");
+                }
+                RuntimeEvent::EffectBlocked { pid, kind, reason, .. } => {
+                    eprintln!("[tick {tick_n}] effect BLOCKED: pid={pid} kind={kind:?} reason={reason}");
+                }
+                RuntimeEvent::ProcessExited { pid, reason } => {
+                    eprintln!("[tick {tick_n}] process exited: pid={pid} reason={reason:?}");
+                }
+                _ => {}
+            }
+        }
 
         // Auto-approve any pending human approvals (escalated critical tickets).
         let pending = store_clone.list();
         for approval in &pending {
             eprintln!(
-                "[tick {tick_n}] auto-approving effect_id={} kind={:?}",
+                "[tick {tick_n}] auto-approving: effect_id={} description={}",
                 approval.effect_id.raw(),
-                approval.kind
+                &approval.description[..approval.description.len().min(80)]
             );
             rt.resolve_approval(approval.effect_id.raw(), "approve", serde_json::json!({}));
         }
@@ -109,8 +126,12 @@ fn test_triage_pipeline_end_to_end() {
         // Check if coordinator has completed.
         let completed = rt.take_completed();
         for (pid, reason) in &completed {
-            eprintln!("[tick {tick_n}] process {pid} completed: {reason:?}");
             if *pid == coord {
+                let elapsed = start.elapsed();
+                eprintln!(
+                    "\n=== Triage pipeline completed at tick {tick_n} ({:.1}s) ===",
+                    elapsed.as_secs_f64()
+                );
                 coordinator_done = true;
                 assert!(
                     matches!(reason, zeptort::error::Reason::Normal),
@@ -120,8 +141,15 @@ fn test_triage_pipeline_end_to_end() {
         }
 
         if coordinator_done {
-            eprintln!("Triage pipeline finished after {tick_n} ticks.");
             break;
+        }
+
+        // Periodic heartbeat every 25 ticks (~5s)
+        if tick_n > 0 && tick_n % 25 == 0 {
+            eprintln!(
+                "[tick {tick_n}] heartbeat: {:.1}s elapsed, {stepped} processes stepped this tick",
+                start.elapsed().as_secs_f64()
+            );
         }
     }
 

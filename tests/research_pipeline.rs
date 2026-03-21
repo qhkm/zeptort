@@ -16,7 +16,10 @@ use zeptort::{
         worker::WorkerBehavior,
     },
     effects::config::ProviderConfig,
-    kernel::runtime::SchedulerRuntime,
+    kernel::{
+        event_bus::RuntimeEvent,
+        runtime::SchedulerRuntime,
+    },
     pid::Pid,
 };
 
@@ -88,17 +91,34 @@ fn test_research_pipeline_end_to_end() {
     rt.send(Envelope::text(coord, topic));
 
     // Tick loop — up to 500 ticks with 100 ms sleep between each.
-    // Real LLM calls will complete asynchronously via the reactor;
-    // each tick drains reactor completions and drives the scheduler.
     let mut coordinator_done = false;
+    let start = std::time::Instant::now();
     for tick_n in 0..500 {
         std::thread::sleep(std::time::Duration::from_millis(100));
         rt.tick();
+
+        // Log runtime events
+        for (_seq, event) in rt.drain_events() {
+            match &event {
+                RuntimeEvent::EffectDispatched { pid, kind, .. } => {
+                    eprintln!("[tick {tick_n}] effect dispatched: pid={pid} kind={kind:?}");
+                }
+                RuntimeEvent::EffectCompleted { pid, kind, status, .. } => {
+                    eprintln!("[tick {tick_n}] effect completed: pid={pid} kind={kind:?} status={status}");
+                }
+                RuntimeEvent::EffectBlocked { pid, kind, reason, .. } => {
+                    eprintln!("[tick {tick_n}] effect BLOCKED: pid={pid} kind={kind:?} reason={reason}");
+                }
+                _ => {}
+            }
+        }
 
         let completed = rt.take_completed();
         for (pid, reason) in &completed {
             eprintln!("[tick {tick_n}] process {pid} completed: {reason:?}");
             if *pid == coord {
+                let elapsed = start.elapsed();
+                eprintln!("\n=== Research pipeline completed at tick {tick_n} ({:.1}s) ===", elapsed.as_secs_f64());
                 coordinator_done = true;
                 assert!(
                     matches!(reason, zeptort::error::Reason::Normal),
@@ -108,8 +128,11 @@ fn test_research_pipeline_end_to_end() {
         }
 
         if coordinator_done {
-            eprintln!("Pipeline finished after {tick_n} ticks.");
             break;
+        }
+
+        if tick_n > 0 && tick_n % 50 == 0 {
+            eprintln!("[tick {tick_n}] heartbeat: {:.1}s elapsed", start.elapsed().as_secs_f64());
         }
     }
 
