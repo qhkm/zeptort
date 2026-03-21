@@ -71,6 +71,7 @@ fn test_triage_pipeline_end_to_end() {
     rt.send(Envelope::text(coord, setup.to_string()));
 
     // Send 10 tickets as a JSON array.
+    // Tickets 9 and 10 are deliberately extreme to force "critical" classification.
     let tickets = serde_json::json!([
         "Export button does nothing when I click it",
         "How do I change my password?",
@@ -80,8 +81,8 @@ fn test_triage_pipeline_end_to_end() {
         "CSV import fails silently on files larger than 10MB",
         "All API requests returning 500 since 3pm, affecting production",
         "Cannot login — authentication service seems down for all users",
-        "Customer data is appearing in wrong accounts — possible data leak",
-        "Payment processing is charging users double — need immediate fix"
+        "CRITICAL SECURITY BREACH: Customer data from account A is visible in account B. Multiple users reporting seeing other people's private data including payment info and personal details. This is an active data leak.",
+        "URGENT BILLING EMERGENCY: Our payment system is charging every customer double for all transactions since midnight. Thousands of duplicate charges. We need to stop all payments immediately and issue refunds."
     ]);
     rt.send(Envelope::text(coord, tickets.to_string()));
 

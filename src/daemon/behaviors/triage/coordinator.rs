@@ -139,6 +139,13 @@ impl StepBehavior for TriageCoordinator {
                         .unwrap_or_default();
 
                     let ticket = &self.tickets[self.current_ticket];
+                    eprintln!(
+                        "[triage] ticket {}/{}: urgency={} | {}",
+                        self.current_ticket + 1,
+                        self.tickets.len(),
+                        urgency,
+                        &ticket[..ticket.len().min(60)]
+                    );
 
                     if urgency == "critical" {
                         // Send ticket + classification to escalator.

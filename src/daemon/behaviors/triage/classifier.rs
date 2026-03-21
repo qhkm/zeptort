@@ -35,7 +35,7 @@ impl ClassifierBehavior {
             "messages": [
                 {
                     "role": "system",
-                    "content": "Classify this support ticket. Return ONLY valid JSON: {\"urgency\": \"low|medium|high|critical\", \"category\": \"string\", \"summary\": \"one sentence\"}"
+                    "content": "Classify this support ticket urgency. Return ONLY valid JSON: {\"urgency\": \"low|medium|high|critical\", \"category\": \"string\", \"summary\": \"one sentence\"}\n\nClassification rules:\n- critical: data loss, security breach, payment/billing errors, system-wide outage affecting all users\n- high: production issues affecting many users, authentication failures\n- medium: feature broken for some users, integration failures\n- low: how-to questions, minor UI issues, slow performance"
                 },
                 {
                     "role": "user",
