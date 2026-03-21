@@ -32,9 +32,13 @@ impl AggregatorBehavior {
 
     /// Build the LLM effect input payload for the given sections text.
     fn build_llm_input(&self, text: &str) -> serde_json::Value {
+        let model = match self.provider.as_str() {
+            "anthropic" => "claude-sonnet-4-20250514",
+            _ => "gpt-4o-mini",
+        };
         serde_json::json!({
-            "provider": "anthropic",
-            "model": "claude-sonnet-4-20250514",
+            "provider": self.provider,
+            "model": model,
             "system": "You are a research synthesis assistant. Given a set of research sections, synthesize them into a cohesive, well-structured report. Preserve key findings, ensure logical flow, and produce a comprehensive summary.",
             "messages": [
                 {
@@ -134,8 +138,8 @@ mod tests {
         // Verify the effect input structure.
         if let StepResult::Suspend(req) = result {
             let input = &req.input;
-            assert_eq!(input["provider"], "anthropic");
-            assert_eq!(input["model"], "claude-sonnet-4-20250514");
+            assert_eq!(input["provider"], "anthropic"); // test uses anthropic provider
+            assert_eq!(input["model"], "claude-sonnet-4-20250514"); // anthropic → claude model
             assert!(input["system"].as_str().is_some(), "system prompt should be present");
             let messages = input["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 1);

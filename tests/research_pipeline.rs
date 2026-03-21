@@ -47,10 +47,11 @@ fn test_research_pipeline_end_to_end() {
         .with_budget_gate(Some(100_000), Some(500_000));
 
     // Spawn coordinator first with empty pids (will be set via setup message).
+    // Using openai for all agents since Anthropic account has no credits.
     let coord = rt.spawn(Box::new(CoordinatorBehavior::new(
         vec![],
         Pid::from_raw(0), // placeholder aggregator, replaced by setup message
-        "anthropic",
+        "openai",
     )));
 
     // Spawn 4 workers, each reporting results back to the coordinator.
@@ -61,7 +62,7 @@ fn test_research_pipeline_end_to_end() {
     }
 
     // Spawn aggregator, which reports back to the coordinator.
-    let agg = rt.spawn(Box::new(AggregatorBehavior::new(coord, "anthropic")));
+    let agg = rt.spawn(Box::new(AggregatorBehavior::new(coord, "openai")));
 
     // Link coordinator to all workers so it receives ExitLinked signals
     // if any worker crashes.
