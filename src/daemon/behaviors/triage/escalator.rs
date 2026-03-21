@@ -8,7 +8,7 @@ use crate::pid::Pid;
 
 /// State machine for EscalatorBehavior.
 ///
-/// ```
+/// ```text
 /// Idle → WaitingSummary → WaitingApproval
 ///   ↑                          |
 ///   +———— (returns to Idle) ←——+
