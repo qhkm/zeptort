@@ -621,6 +621,17 @@ impl SchedulerEngine {
         self.name_registry.whereis(name)
     }
 
+    /// Set trap_exit on a process. Returns true if the process
+    /// was found, false otherwise.
+    pub fn set_trap_exit(&mut self, pid: Pid, trap: bool) -> bool {
+        if let Some(proc) = self.processes.get_mut(&pid) {
+            proc.set_trap_exit(trap);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Send a message to a named process.
     pub fn send_named(&mut self, name: &str, mut env: Envelope) -> Result<(), String> {
         let pid = self
@@ -1321,6 +1332,13 @@ mod tests {
             engine.effect_state(effect_id.raw()).is_none(),
             "effect state should be gone after delivery"
         );
+    }
+
+    #[test]
+    fn test_set_trap_exit_on_process() {
+        let mut engine = SchedulerEngine::new();
+        let pid = engine.spawn(Box::new(Echo));
+        assert!(engine.set_trap_exit(pid, true));
     }
 
     #[test]
