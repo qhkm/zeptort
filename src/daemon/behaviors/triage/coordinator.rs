@@ -180,6 +180,12 @@ impl StepBehavior for TriageCoordinator {
                 EnvelopePayload::User(Payload::Text(text)) => {
                     self.current_classification = text.clone();
 
+                    // Debug: show raw classification from LLM
+                    eprintln!(
+                        "[triage] raw classification: {}",
+                        &text[..text.len().min(200)]
+                    );
+
                     // Parse urgency from classification JSON.
                     // LLMs often wrap JSON in markdown code blocks or add preamble.
                     let urgency = parse_urgency(text);

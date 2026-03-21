@@ -189,7 +189,9 @@ impl StepBehavior for CoordinatorBehavior {
             },
 
             CoordinatorState::Decomposing => match &msg.payload {
-                EnvelopePayload::Effect(result) => {
+                EnvelopePayload::Effect(result)
+                    if result.status == crate::core::effect::EffectStatus::Succeeded =>
+                {
                     // Extract content string from result output.
                     let content = result
                         .output

@@ -81,8 +81,10 @@ impl StepBehavior for EscalatorBehavior {
                 StepResult::Suspend(EffectRequest::new(EffectKind::LlmCall, input))
             }
 
-            // LLM summary received — request human approval.
-            (EscalatorState::WaitingSummary, EnvelopePayload::Effect(result)) => {
+            // LLM summary received — request human approval. Ignore Streaming chunks.
+            (EscalatorState::WaitingSummary, EnvelopePayload::Effect(result))
+                if result.status == EffectStatus::Succeeded =>
+            {
                 self.summary = result
                     .output
                     .as_ref()

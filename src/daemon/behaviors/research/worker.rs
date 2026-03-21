@@ -68,8 +68,11 @@ impl StepBehavior for WorkerBehavior {
                 StepResult::Suspend(req)
             }
 
-            // LLM effect result arrives — extract content, forward to coordinator, finish.
-            EnvelopePayload::Effect(result) if self.waiting => {
+            // LLM effect result — only process Succeeded, ignore Streaming chunks.
+            EnvelopePayload::Effect(result)
+                if self.waiting
+                    && result.status == crate::core::effect::EffectStatus::Succeeded =>
+            {
                 let content = result
                     .output
                     .as_ref()
