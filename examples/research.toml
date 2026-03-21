@@ -1,0 +1,23 @@
+# Research Pipeline — example config for zeptort daemon
+# Run: ANTHROPIC_API_KEY=... OPENAI_API_KEY=... zeptort daemon examples/research.toml
+
+[runtime]
+max_reductions = 200
+
+[budget]
+max_usd = 0.50
+max_tokens = 100000
+
+[providers.anthropic]
+model = "claude-sonnet-4-20250514"
+
+[providers.openai]
+model = "gpt-4o-mini"
+
+[agents.research_coordinator]
+type = "research_coordinator"
+topic = "Compare Rust async runtimes: Tokio vs async-std vs smol vs glommio"
+worker_count = 4
+worker_provider = "openai"
+coordinator_provider = "anthropic"
+aggregator_provider = "anthropic"
