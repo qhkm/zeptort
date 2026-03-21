@@ -5,6 +5,58 @@ use crate::core::turn_context::TurnContext;
 use crate::error::Reason;
 use crate::pid::Pid;
 
+/// Extract urgency from LLM classification text.
+/// Handles: raw JSON, markdown-wrapped JSON, or plain text with urgency keyword.
+fn parse_urgency(text: &str) -> String {
+    // Try direct JSON parse
+    if let Some(u) = try_extract_urgency(text) {
+        return u;
+    }
+    // Try stripping markdown code block
+    let stripped = text
+        .trim()
+        .strip_prefix("```json")
+        .or_else(|| text.trim().strip_prefix("```"))
+        .unwrap_or(text)
+        .trim()
+        .strip_suffix("```")
+        .unwrap_or(text)
+        .trim();
+    if let Some(u) = try_extract_urgency(stripped) {
+        return u;
+    }
+    // Try finding JSON object in the text
+    if let Some(start) = text.find('{') {
+        if let Some(end) = text.rfind('}') {
+            if let Some(u) = try_extract_urgency(&text[start..=end]) {
+                return u;
+            }
+        }
+    }
+    // Fallback: scan for urgency keywords
+    let lower = text.to_lowercase();
+    if lower.contains("critical") {
+        return "critical".to_string();
+    }
+    if lower.contains("high") {
+        return "high".to_string();
+    }
+    if lower.contains("medium") {
+        return "medium".to_string();
+    }
+    "low".to_string()
+}
+
+fn try_extract_urgency(text: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| {
+            v.get("urgency")
+                .and_then(|u| u.as_str())
+                .map(|s| s.to_lowercase())
+        })
+}
+
 /// State machine phases for the triage coordinator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TriageState {
@@ -129,14 +181,8 @@ impl StepBehavior for TriageCoordinator {
                     self.current_classification = text.clone();
 
                     // Parse urgency from classification JSON.
-                    let urgency = serde_json::from_str::<serde_json::Value>(text)
-                        .ok()
-                        .and_then(|v| {
-                            v.get("urgency")
-                                .and_then(|u| u.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .unwrap_or_default();
+                    // LLMs often wrap JSON in markdown code blocks or add preamble.
+                    let urgency = parse_urgency(text);
 
                     let ticket = &self.tickets[self.current_ticket];
                     eprintln!(
