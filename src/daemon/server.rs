@@ -81,6 +81,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/spawn", post(spawn_agent))
         .route("/kill/{pid}", post(kill_process))
         .route("/config/reload", post(reload_config))
+        .route("/journal/verify", get(journal_verify))
         .route("/journal/{pid}", get(get_journal))
         .route("/snapshots/{pid}", get(list_snapshots))
         .route("/mcp", post(mcp::handle))
@@ -407,6 +408,24 @@ async fn list_snapshots(
         .list_snapshots(Pid::from_raw(pid))
         .map_err(|e| ApiError::new("bad_request", e))?;
     Ok(Json(serde_json::json!(snapshots)))
+}
+
+async fn journal_verify(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let rt = state.runtime.lock().await;
+    match rt.verify_journal() {
+        Ok(report) => Json(serde_json::json!({
+            "entries_checked": report.entries_checked,
+            "chain_intact": report.chain_intact,
+        })),
+        Err(e) if e.contains("durability is not enabled") => Json(serde_json::json!({
+            "entries_checked": 0,
+            "chain_intact": true,
+            "message": "durability is not enabled; verification skipped",
+        })),
+        Err(e) => Json(serde_json::json!({
+            "error": e,
+        })),
+    }
 }
 
 async fn list_approvals(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -969,5 +988,47 @@ auto_start = true
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert!(json.is_array());
+    }
+
+    #[tokio::test]
+    async fn test_journal_verify_without_durability() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/journal/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["chain_intact"], true);
+        assert!(json["message"].as_str().unwrap().contains("durability"));
+    }
+
+    #[tokio::test]
+    async fn test_journal_verify_with_durability() {
+        let app = build_router(make_durable_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/journal/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["chain_intact"], true);
+        assert_eq!(json["entries_checked"], 0);
     }
 }

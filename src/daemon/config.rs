@@ -9,6 +9,30 @@ pub struct DaemonConfig {
     pub daemon: DaemonSection,
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
+    pub shield: Option<ShieldSection>,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct ShieldSection {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub use_defaults: bool,
+    #[serde(default)]
+    pub rules: Vec<ShieldRuleConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct ShieldRuleConfig {
+    pub name: String,
+    pub category: String,
+    pub pattern: String,
+    pub action: String,
+    pub severity: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -386,5 +410,40 @@ bearer_token = "   "
         )
         .unwrap_err();
         assert!(err.contains("bearer_token"));
+    }
+
+    #[test]
+    fn test_parse_shield_config() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+use_defaults = true
+
+[[shield.rules]]
+name = "block_internal"
+category = "custom"
+pattern = "internal\\."
+action = "block"
+severity = "high"
+"#;
+        let config = DaemonConfig::from_toml(toml_str).unwrap();
+        let shield = config.shield.unwrap();
+        assert!(shield.enabled);
+        assert!(shield.use_defaults);
+        assert_eq!(shield.rules.len(), 1);
+        assert_eq!(shield.rules[0].name, "block_internal");
+    }
+
+    #[test]
+    fn test_parse_config_without_shield() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+"#;
+        let config = DaemonConfig::from_toml(toml_str).unwrap();
+        assert!(config.shield.is_none());
     }
 }

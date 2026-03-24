@@ -1017,6 +1017,15 @@ impl SchedulerRuntime {
             .map_err(|e| format!("snapshot list failed: {e}"))
     }
 
+    pub fn verify_journal(
+        &self,
+    ) -> Result<crate::durability::journal::VerifyReport, String> {
+        self.turn_executor
+            .as_ref()
+            .ok_or_else(|| "durability is not enabled".to_string())?
+            .verify_journal()
+    }
+
     /// Mutable access to the engine.
     pub fn engine_mut(&mut self) -> &mut SchedulerEngine {
         &mut self.engine
