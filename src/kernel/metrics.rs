@@ -40,6 +40,9 @@ impl Metrics {
             "approvals.denied",
             "approvals.timed_out",
             "approvals.input_received",
+            "shield.scanned",
+            "shield.blocked",
+            "shield.redacted",
         ] {
             counters.insert(name, AtomicU64::new(0));
         }

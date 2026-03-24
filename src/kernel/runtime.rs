@@ -77,6 +77,8 @@ pub struct SchedulerRuntime {
     policy: Option<PolicyEngine>,
     event_bus: EventBus,
     metrics: Metrics,
+    #[cfg(feature = "shield")]
+    shield: Option<zeptoshield::ShieldConfig>,
 }
 
 fn persisted_artifact_count(result: &EffectResult) -> u64 {
@@ -121,6 +123,8 @@ impl SchedulerRuntime {
             policy: None,
             event_bus: EventBus::new(10_000),
             metrics: Metrics::new(),
+            #[cfg(feature = "shield")]
+            shield: None,
         }
     }
 
@@ -183,6 +187,8 @@ impl SchedulerRuntime {
             policy: None,
             event_bus: EventBus::new(10_000),
             metrics: Metrics::new(),
+            #[cfg(feature = "shield")]
+            shield: None,
         })
     }
 
@@ -257,6 +263,13 @@ impl SchedulerRuntime {
         self
     }
 
+    /// Attach a shield config for content scanning of effect payloads.
+    #[cfg(feature = "shield")]
+    pub fn with_shield(mut self, config: zeptoshield::ShieldConfig) -> Self {
+        self.shield = Some(config);
+        self
+    }
+
     /// Set max reductions per process per tick.
     pub fn with_max_reductions(mut self, max: u32) -> Self {
         self.engine = self.engine.with_max_reductions(max);
@@ -299,6 +312,58 @@ impl SchedulerRuntime {
     /// Send a message to a process.
     pub fn send(&mut self, env: Envelope) {
         self.engine.send(env);
+    }
+
+    #[cfg(feature = "shield")]
+    fn shield_scan_effects(
+        &self,
+        effects: &mut Vec<(Pid, EffectRequest)>,
+    ) -> HashMap<Pid, Vec<EffectRequest>> {
+        let Some(ref shield) = self.shield else {
+            return HashMap::new();
+        };
+        let mut blocked: HashMap<Pid, Vec<EffectRequest>> = HashMap::new();
+        let mut i = 0;
+
+        while i < effects.len() {
+            let payload_bytes = serde_json::to_vec(&effects[i].1.input).unwrap_or_default();
+            let result = zeptoshield::scan(&payload_bytes, shield);
+            self.metrics.inc("shield.scanned");
+            match result.decision {
+                zeptoshield::Decision::Deny(_) => {
+                    self.metrics.inc("shield.blocked");
+                    let (pid, req) = effects.remove(i);
+                    blocked.entry(pid).or_default().push(req);
+                }
+                zeptoshield::Decision::Redacted(new_payload) => {
+                    match serde_json::from_slice(&new_payload) {
+                        Ok(sanitized) => {
+                            effects[i].1.input = sanitized;
+                            self.metrics.inc("shield.redacted");
+                            i += 1;
+                        }
+                        Err(_) => {
+                            self.metrics.inc("shield.blocked");
+                            let (pid, req) = effects.remove(i);
+                            blocked.entry(pid).or_default().push(req);
+                        }
+                    }
+                }
+                zeptoshield::Decision::Allow => {
+                    i += 1;
+                }
+            }
+        }
+
+        blocked
+    }
+
+    #[cfg(not(feature = "shield"))]
+    fn shield_scan_effects(
+        &self,
+        _effects: &mut Vec<(Pid, EffectRequest)>,
+    ) -> HashMap<Pid, Vec<EffectRequest>> {
+        HashMap::new()
     }
 
     /// Run one tick of the runtime:
@@ -489,7 +554,8 @@ impl SchedulerRuntime {
         }
 
         // 4. Take outbound effects, messages, and patches
-        let effects = self.engine.take_outbound_effects();
+        let mut effects = self.engine.take_outbound_effects();
+        let blocked_by_pid = self.shield_scan_effects(&mut effects);
         let messages = self.engine.take_outbound_messages();
         let patches = self.engine.take_state_patches();
 
@@ -526,17 +592,57 @@ impl SchedulerRuntime {
             pids.extend(messages_by_sender.keys());
             pids.extend(patches_by_pid.keys().copied());
 
+            // Build blocked-effect journal entries
+            use crate::durability::journal::JournalEntryType;
+            let mut blocked_entries_by_pid: HashMap<Pid, Vec<JournalEntry>> = HashMap::new();
+            for (pid, blocked_reqs) in &blocked_by_pid {
+                for req in blocked_reqs {
+                    let audit_payload = serde_json::json!({
+                        "effect_id": req.effect_id.raw(),
+                        "kind": format!("{:?}", req.kind),
+                        "reason": "blocked by shield",
+                        "result": {
+                            "effect_id": req.effect_id.raw(),
+                            "status": "Failed",
+                            "output": null,
+                            "error": "blocked by shield",
+                        }
+                    });
+                    blocked_entries_by_pid.entry(*pid).or_default().push(
+                        JournalEntry::new(
+                            *pid,
+                            JournalEntryType::EffectShieldBlocked,
+                            Some(serde_json::to_vec(&audit_payload).unwrap()),
+                        ),
+                    );
+                    blocked_entries_by_pid.entry(*pid).or_default().push(
+                        JournalEntry::new(
+                            *pid,
+                            JournalEntryType::EffectResultRecorded,
+                            Some(serde_json::to_vec(&req.effect_id.raw()).unwrap()),
+                        ),
+                    );
+                }
+            }
+
+            // Extend pids to include blocked-only pids
+            pids.extend(blocked_entries_by_pid.keys().copied());
+
             // Build and commit TurnCommit per pid
             for pid in pids {
                 let mut journal_entries = Vec::new();
                 if let Some(state_data) = patches_by_pid.remove(&pid) {
-                    use crate::durability::journal::{JournalEntry, JournalEntryType};
                     journal_entries.push(JournalEntry::new(
                         pid,
                         JournalEntryType::StatePatched,
                         Some(state_data),
                     ));
                 }
+
+                // Merge blocked entries for this pid
+                journal_entries.extend(
+                    blocked_entries_by_pid.remove(&pid).unwrap_or_default(),
+                );
 
                 let turn = TurnCommit {
                     pid,
@@ -566,6 +672,14 @@ impl SchedulerRuntime {
         // 7. Process outbound effects (budget gate -> reactor)
         for (pid, req) in effects {
             self.dispatch_effect_request(pid, req);
+        }
+
+        // 7b. Deliver failure results for shield-blocked effects
+        for (_pid, blocked_reqs) in blocked_by_pid {
+            for req in blocked_reqs {
+                let result = EffectResult::failure(req.effect_id, "blocked by shield");
+                self.engine.deliver_effect_result(result);
+            }
         }
 
         // 8. Process rollback requests
@@ -950,6 +1064,13 @@ impl SchedulerRuntime {
                 pending.last_state.clone(),
             )?;
             self.dispatch_effect_request(pid, pending.request);
+        }
+
+        // Deliver recovered effect results (e.g. shield-blocked)
+        // directly into mailbox — don't use deliver_effect_result
+        // because that requires the effect to be in pending_effects
+        for result in recovered.recovered_effect_results {
+            self.engine.send(Envelope::effect_result(pid, result));
         }
 
         self.metrics.inc("processes.spawned");

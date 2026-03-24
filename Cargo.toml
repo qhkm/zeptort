@@ -35,10 +35,12 @@ clap = { version = "4", features = ["derive"] }
 toml = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 zeptocapsule = { path = "../zeptocapsule" }
+zeptoshield = { path = "../zeptoshield", optional = true }
 
 [features]
 default = []
 integration_tests = []
+shield = ["dep:zeptoshield"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "test-util"] }
