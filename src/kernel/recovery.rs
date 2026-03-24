@@ -1,5 +1,5 @@
 use crate::core::behavior::StepBehavior;
-use crate::core::effect::{EffectRequest, EffectState};
+use crate::core::effect::{EffectId, EffectRequest, EffectResult, EffectState, EffectStatus};
 use crate::core::timer::TimerSpec;
 use crate::durability::journal::{Journal, JournalEntryType};
 use crate::durability::snapshot::SnapshotStore;
@@ -26,6 +26,7 @@ pub struct RecoveredProcess {
     pub entry: ProcessEntry,
     pub pending_effects: Vec<PendingEffectRecovery>,
     pub timers: Vec<TimerSpec>,
+    pub recovered_effect_results: Vec<EffectResult>,
 }
 
 impl<'a> RecoveryCoordinator<'a> {
@@ -134,6 +135,7 @@ impl<'a> RecoveryCoordinator<'a> {
         let mut effect_states: std::collections::HashMap<u64, EffectState> =
             std::collections::HashMap::new();
         let mut completed_effects = std::collections::HashSet::new();
+        let mut recovered_effect_results: Vec<EffectResult> = Vec::new();
 
         for entry in &entries {
             match &entry.entry_type {
@@ -163,6 +165,39 @@ impl<'a> RecoveryCoordinator<'a> {
                     if let Some(ref payload) = entry.payload {
                         if let Ok(id) = serde_json::from_slice::<u64>(payload) {
                             completed_effects.insert(id);
+                        }
+                    }
+                }
+                JournalEntryType::EffectShieldBlocked => {
+                    if let Some(ref payload) = entry.payload {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(payload) {
+                            // Try to deserialize the embedded result object first
+                            let effect_result = if let Some(result_val) = val.get("result") {
+                                serde_json::from_value::<EffectResult>(result_val.clone()).ok()
+                            } else {
+                                None
+                            };
+
+                            let effect_result = effect_result.unwrap_or_else(|| {
+                                // Fallback: construct a failure result from effect_id and reason
+                                let eid = val
+                                    .get("effect_id")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let reason = val
+                                    .get("reason")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("blocked by shield")
+                                    .to_string();
+                                EffectResult {
+                                    effect_id: EffectId::from_raw(eid),
+                                    status: EffectStatus::Failed,
+                                    output: None,
+                                    error: Some(reason),
+                                }
+                            });
+
+                            recovered_effect_results.push(effect_result);
                         }
                     }
                 }
@@ -197,6 +232,7 @@ impl<'a> RecoveryCoordinator<'a> {
             entry,
             pending_effects,
             timers,
+            recovered_effect_results,
         })
     }
 }
@@ -205,7 +241,7 @@ impl<'a> RecoveryCoordinator<'a> {
 mod tests {
     use super::*;
     use crate::core::behavior::StepBehavior;
-    use crate::core::effect::{EffectKind, EffectRequest, EffectState};
+    use crate::core::effect::{EffectKind, EffectRequest, EffectState, EffectStatus};
     use crate::core::message::Envelope;
     use crate::core::step_result::StepResult;
     use crate::core::turn_context::TurnContext;
@@ -661,6 +697,82 @@ mod tests {
             result.is_ok(),
             "no version recorded should recover normally",
         );
+    }
+
+    #[test]
+    fn test_recovery_handles_shield_blocked_effect() {
+        let journal = Journal::open_in_memory().unwrap();
+        let snapshots = SnapshotStore::open_in_memory().unwrap();
+        let pid = Pid::from_raw(1);
+
+        // Create an effect request
+        let req = EffectRequest::new(EffectKind::LlmCall, serde_json::json!({"prompt": "test"}));
+        let effect_id_raw = req.effect_id.raw();
+
+        // Journal: effect requested
+        journal
+            .append(&JournalEntry::new(
+                pid,
+                JournalEntryType::EffectRequested,
+                Some(serde_json::to_vec(&req).unwrap()),
+            ))
+            .unwrap();
+
+        // Journal: effect shield blocked (with audit payload)
+        let shield_payload = serde_json::json!({
+            "effect_id": effect_id_raw,
+            "kind": "LlmCall",
+            "reason": "blocked by shield",
+            "result": {
+                "effect_id": effect_id_raw,
+                "status": "Failed",
+                "output": null,
+                "error": "blocked by shield"
+            }
+        });
+        journal
+            .append(&JournalEntry::new(
+                pid,
+                JournalEntryType::EffectShieldBlocked,
+                Some(serde_json::to_vec(&shield_payload).unwrap()),
+            ))
+            .unwrap();
+
+        // Journal: effect result recorded (completion marker)
+        journal
+            .append(&JournalEntry::new(
+                pid,
+                JournalEntryType::EffectResultRecorded,
+                Some(serde_json::to_vec(&effect_id_raw).unwrap()),
+            ))
+            .unwrap();
+
+        let coord = RecoveryCoordinator::new(&journal, &snapshots);
+        let result = coord
+            .recover_process(pid, &|| {
+                Box::new(Restorable {
+                    state: String::new(),
+                })
+            })
+            .unwrap();
+
+        // The EffectResultRecorded marks it complete, so no pending effects
+        assert!(
+            result.pending_effects.is_empty(),
+            "shield-blocked effect should be completed (not pending)"
+        );
+
+        // The recovered_effect_results should contain the failure result
+        assert_eq!(
+            result.recovered_effect_results.len(),
+            1,
+            "should have one recovered effect result from shield block"
+        );
+        let recovered = &result.recovered_effect_results[0];
+        assert_eq!(recovered.effect_id.raw(), effect_id_raw);
+        assert_eq!(recovered.status, EffectStatus::Failed);
+        assert_eq!(recovered.error.as_deref(), Some("blocked by shield"));
+        assert!(recovered.output.is_none());
     }
 
     #[test]

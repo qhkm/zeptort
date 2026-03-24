@@ -33,6 +33,7 @@ pub enum JournalEntryType {
     CompensationStarted,
     CompensationStepCompleted,
     CompensationFinished,
+    EffectShieldBlocked,
 }
 
 impl JournalEntryType {
@@ -64,6 +65,7 @@ impl JournalEntryType {
             Self::CompensationStarted => "compensation_started",
             Self::CompensationStepCompleted => "compensation_step_completed",
             Self::CompensationFinished => "compensation_finished",
+            Self::EffectShieldBlocked => "effect_shield_blocked",
         }
     }
 
@@ -95,6 +97,7 @@ impl JournalEntryType {
             "compensation_started" => Some(Self::CompensationStarted),
             "compensation_step_completed" => Some(Self::CompensationStepCompleted),
             "compensation_finished" => Some(Self::CompensationFinished),
+            "effect_shield_blocked" => Some(Self::EffectShieldBlocked),
             _ => None,
         }
     }
