@@ -71,17 +71,20 @@ fn extract_scannable_fields(
             }
             if let Some(msgs) = input.get("messages").and_then(|v| v.as_array()) {
                 for (i, msg) in msgs.iter().enumerate() {
-                    if let Some(c) = msg.get("content") {
-                        fields.push((format!("messages[{i}].content"), json_value_to_scannable_bytes(c)));
+                    // Only scan user-role messages. System prompts and prior
+                    // assistant outputs are trusted content — scanning them
+                    // causes false positives on code examples, SQL tutorials, etc.
+                    let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                    if role == "user" {
+                        if let Some(c) = msg.get("content") {
+                            fields.push((format!("messages[{i}].content"), json_value_to_scannable_bytes(c)));
+                        }
                     }
                 }
             }
-            if let Some(sp) = input.get("system_prompt") {
-                fields.push(("system_prompt".into(), json_value_to_scannable_bytes(sp)));
-            }
             // Fallback: if no recognized fields found, scan full input
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -98,7 +101,7 @@ fn extract_scannable_fields(
                 }
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -110,7 +113,7 @@ fn extract_scannable_fields(
                 }
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -122,7 +125,7 @@ fn extract_scannable_fields(
                 }
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -134,19 +137,20 @@ fn extract_scannable_fields(
                 }
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
         EffectKind::ObjectPut => {
+            // Actual reactor schema: data_base64 (base64-encoded bytes),
+            // media_type (string), optional ttl_ms (integer).
+            // data_base64 is the user-controlled content.
             let mut fields = vec![];
-            for key in ["value", "data", "content"] {
-                if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
-                }
+            if let Some(v) = input.get("data_base64") {
+                fields.push(("data_base64".into(), json_value_to_scannable_bytes(v)));
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -156,7 +160,7 @@ fn extract_scannable_fields(
                 fields.push(("query".into(), json_value_to_scannable_bytes(v)));
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -168,7 +172,7 @@ fn extract_scannable_fields(
                 }
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -180,7 +184,7 @@ fn extract_scannable_fields(
                 }
             }
             if fields.is_empty() {
-                fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
             }
             fields
         }
@@ -221,7 +225,7 @@ fn extract_by_policy(input: &serde_json::Value, paths: &[String]) -> Vec<(String
         }
     }
     if fields.is_empty() {
-        fields.push(("input".into(), serde_json::to_vec(input).unwrap_or_default()));
+        fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
     }
     fields
 }
@@ -272,7 +276,16 @@ if has_block {
     let mut input = effects[i].1.input.clone();
     let mut redact_failed = false;
     for (field_path, sanitized) in &redact_fields {
-        if let Ok(sanitized_value) = serde_json::from_slice::<serde_json::Value>(sanitized) {
+        if field_path == "__root__" {
+            // Fallback path: the entire payload was scanned as one blob.
+            // Replace the entire input, not a nested field.
+            if let Ok(sanitized_value) = serde_json::from_slice::<serde_json::Value>(sanitized) {
+                input = sanitized_value;
+            } else {
+                redact_failed = true;
+                break;
+            }
+        } else if let Ok(sanitized_value) = serde_json::from_slice::<serde_json::Value>(sanitized) {
             set_json_field(&mut input, field_path, sanitized_value);
         } else if let Ok(s) = String::from_utf8(sanitized.clone()) {
             set_json_field(&mut input, field_path, serde_json::Value::String(s));
@@ -369,12 +382,12 @@ pub struct ShieldSection {
 
 | EffectKind | Scanned fields |
 |---|---|
-| `LlmCall` | `prompt`, `messages[].content`, `system_prompt` |
+| `LlmCall` | `prompt`, `messages[].content` (user role only) |
 | `Http` | `body`, `url`, `headers.*` |
 | `DbQuery` / `DbWrite` | `query`, `params` |
 | `CliExec` / `SandboxExec` | `command`, `args` |
 | `HumanApproval` / `HumanInput` | `description`, `input` |
-| `ObjectPut` | `value`, `data`, `content` |
+| `ObjectPut` | `data_base64` |
 | `VectorSearch` | `query` |
 | `BrowserAutomation` | `url`, `selector`, `input_text`, `javascript` |
 | `PublishEvent` | `payload`, `data`, `body` |
