@@ -359,9 +359,9 @@ Both `init_schema()` (used by `Journal::open()` / `open_in_memory()`) and `from_
 fn shield_scan_effects(
     &self,
     effects: &mut Vec<(Pid, EffectRequest)>,
-) -> Vec<(Pid, EffectRequest)> {
-    let Some(ref shield) = self.shield else { return vec![] };
-    let mut blocked = vec![];
+) -> HashMap<Pid, Vec<EffectRequest>> {
+    let Some(ref shield) = self.shield else { return HashMap::new() };
+    let mut blocked: HashMap<Pid, Vec<EffectRequest>> = HashMap::new();
     let mut i = 0;
 
     // Manual loop because we need mutable access to req.input for redaction
@@ -373,7 +373,8 @@ fn shield_scan_effects(
         match result.decision {
             Decision::Deny(_reason) => {
                 self.metrics.inc("shield.blocked");
-                blocked.push(effects.remove(i));
+                let (pid, req) = effects.remove(i);
+                blocked.entry(pid).or_default().push(req);
                 // don't increment i — next element shifted into position
             }
             Decision::Redacted(new_payload) => {
@@ -385,7 +386,8 @@ fn shield_scan_effects(
                     }
                     Err(_) => {
                         self.metrics.inc("shield.blocked");
-                        blocked.push(effects.remove(i));
+                        let (pid, req) = effects.remove(i);
+                        blocked.entry(pid).or_default().push(req);
                     }
                 }
             }
@@ -406,13 +408,56 @@ fn shield_scan_effects(
 let mut effects = self.engine.take_outbound_effects();
 
 // Step 1.5: shield scan (mutates effects in place)
-let blocked = self.shield_scan_effects(&mut effects);
+let blocked_by_pid = self.shield_scan_effects(&mut effects);
 
-// Step 2: build TurnCommit from (now sanitized) effects — same code as today
-// ...TurnCommit uses effects_by_pid built from `effects`...
+// Step 2: build per-pid commit inputs from (now sanitized) effects
+// plus any blocked effects that need durable shield journal entries.
+let mut effects_by_pid = group_effects_by_pid(&effects);
+let mut blocked_entries_by_pid = HashMap::<Pid, Vec<JournalEntry>>::new();
 
-// Step 3: commit (journals only allowed/redacted effects with sanitized payloads)
-executor.commit(&turn)?;
+for (pid, blocked_reqs) in &blocked_by_pid {
+    for req in blocked_reqs {
+        blocked_entries_by_pid.entry(*pid).or_default().push(
+            JournalEntry::new(
+                *pid,
+                JournalEntryType::EffectShieldBlocked,
+                Some(make_shield_blocked_payload(req)),
+            )
+        );
+        blocked_entries_by_pid.entry(*pid).or_default().push(
+            JournalEntry::new(
+                *pid,
+                JournalEntryType::EffectResultRecorded,
+                Some(serde_json::to_vec(&req.effect_id.raw()).unwrap()),
+            )
+        );
+    }
+}
+
+// IMPORTANT: include pids that had only blocked effects.
+// Otherwise a turn that produced no allowed effects/messages/patches would skip
+// commit entirely, and the shield failure would not be durable.
+let mut pids = collect_pids_from_effects_messages_patches(...);
+pids.extend(blocked_entries_by_pid.keys().copied());
+
+// Step 3: build and commit TurnCommit per pid
+for pid in pids {
+    let mut journal_entries = Vec::new();
+    // ... existing: add StatePatched entries from patches_by_pid ...
+
+    // Merge blocked-effect journal entries into this pid's TurnCommit
+    journal_entries.extend(blocked_entries_by_pid.remove(&pid).unwrap_or_default());
+
+    let turn = TurnCommit {
+        pid,
+        turn_id: next_turn_id(),
+        journal_entries,
+        outbound_messages: messages_by_sender.remove(&pid).unwrap_or_default(),
+        effect_requests: effects_by_pid.remove(&pid).unwrap_or_default(),
+        state_snapshot: self.engine.snapshot_for(pid),
+    };
+    executor.commit(&turn)?;
+}
 
 // Step 4: dispatch — iterates same `effects` vec (already sanitized)
 for (pid, req) in effects {
@@ -420,10 +465,12 @@ for (pid, req) in effects {
 }
 
 // Step 5: deliver failure results for blocked effects
-for (pid, req) in blocked {
-    self.engine.deliver_effect_result(
-        EffectResult::failure(req.effect_id, "blocked by shield")
-    );
+for (_pid, blocked_reqs) in blocked_by_pid {
+    for req in blocked_reqs {
+        self.engine.deliver_effect_result(
+            EffectResult::failure(req.effect_id, "blocked by shield")
+        );
+    }
 }
 ```
 
@@ -431,6 +478,7 @@ for (pid, req) in blocked {
 - `effects` vec is the **single source** for both journaling and dispatch — no divergence
 - Redacted effects are journaled AND dispatched with sanitized payloads
 - Blocked effects are removed from `effects` before TurnCommit is built
+- PIDs with only blocked effects still produce a `TurnCommit`, so shield failures are durable before delivery
 
 ### Recovery Safety for Blocked Effects
 
@@ -653,12 +701,14 @@ shield = ["dep:zeptoshield"]
 - Atomic commit path skips compaction when hash chaining is active
 - `compute_hash()` is consistent across all three write paths
 - Blocked effects produce both `EffectShieldBlocked` (audit + replayable failure result) and `EffectResultRecorded` (completion marker) entries
+- A pid with only blocked effects still commits a turn containing shield journal entries
 - Recovery coordinator reconstructs shield-blocked failures into `recovered_effect_results`
 
 ### Integration tests (~5 tests)
 
 - Shield modifies `effects` vec before both journaling and dispatch — single source of truth
 - Blocked effects journaled as `EffectShieldBlocked` (not `EffectRequested`)
+- A turn with only blocked effects still commits durable shield entries before failure delivery
 - Redacted effects journaled AND dispatched with sanitized payloads
 - Shield blocks effect when redaction produces invalid JSON
 - Recovery re-enqueues shield-blocked failure results into the mailbox without redispatching the effect
