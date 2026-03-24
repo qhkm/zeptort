@@ -5,7 +5,10 @@ use crate::{
     core::effect::EffectRequest,
     core::message::Envelope,
     durability::{
-        journal::{Journal, JournalEntry, JournalEntryType},
+        journal::{
+            compute_hash, verify_on_connection, Journal, JournalEntry, JournalEntryType,
+            VerifyReport,
+        },
         snapshot::{Snapshot, SnapshotStore},
     },
     pid::Pid,
@@ -38,6 +41,9 @@ pub struct TurnExecutor {
     /// When `Some`, journal + snapshot writes go through
     /// a single shared connection for atomic commit.
     shared_conn: Option<Connection>,
+    /// When true, `commit_atomic` computes SHA-256 hash chains
+    /// and skips journal compaction to preserve chain integrity.
+    hash_chain_enabled: bool,
 }
 
 impl TurnExecutor {
@@ -48,6 +54,7 @@ impl TurnExecutor {
             snapshot_interval: 10,
             turn_counter: std::collections::HashMap::new(),
             shared_conn: None,
+            hash_chain_enabled: false,
         }
     }
 
@@ -71,6 +78,32 @@ impl TurnExecutor {
             snapshot_interval: 10,
             turn_counter: std::collections::HashMap::new(),
             shared_conn: Some(conn),
+            hash_chain_enabled: false,
+        })
+    }
+
+    /// Create a TurnExecutor backed by a single in-memory
+    /// SQLite connection with hash chaining enabled.
+    /// Both journal and snapshot tables live on `shared_conn`,
+    /// and every journal entry includes a SHA-256 hash chain.
+    /// Compaction is disabled to preserve chain integrity.
+    pub fn open_in_memory_with_hash_chain() -> Result<Self, String> {
+        let conn = Connection::open_in_memory().map_err(|e| format!("open_in_memory: {e}"))?;
+        Journal::from_connection(&conn).map_err(|e| format!("journal schema: {e}"))?;
+        SnapshotStore::init_on_connection(&conn).map_err(|e| format!("snapshot schema: {e}"))?;
+
+        // Dummy stores for backward-compat accessor methods
+        let journal = Journal::open_in_memory().map_err(|e| format!("dummy journal: {e}"))?;
+        let snapshot_store =
+            SnapshotStore::open_in_memory().map_err(|e| format!("dummy snapshot: {e}"))?;
+
+        Ok(Self {
+            journal,
+            snapshot_store,
+            snapshot_interval: 10,
+            turn_counter: std::collections::HashMap::new(),
+            shared_conn: Some(conn),
+            hash_chain_enabled: true,
         })
     }
 
@@ -91,6 +124,7 @@ impl TurnExecutor {
             snapshot_interval: 10,
             turn_counter: std::collections::HashMap::new(),
             shared_conn: Some(conn),
+            hash_chain_enabled: false,
         })
     }
 
@@ -151,7 +185,14 @@ impl TurnExecutor {
 
         if let Some(ref conn) = self.shared_conn {
             // ---- Atomic path: single transaction ----
-            Self::commit_atomic(conn, turn, &entries, counter_val, self.snapshot_interval)
+            Self::commit_atomic(
+                conn,
+                turn,
+                &entries,
+                counter_val,
+                self.snapshot_interval,
+                self.hash_chain_enabled,
+            )
         } else {
             // ---- Legacy path: separate stores ----
             Self::commit_legacy(
@@ -172,26 +213,66 @@ impl TurnExecutor {
         entries: &[JournalEntry],
         counter: u64,
         snapshot_interval: u64,
+        hash_chain_enabled: bool,
     ) -> Result<(), String> {
         let tx = conn
             .unchecked_transaction()
             .map_err(|e| format!("begin tx: {e}"))?;
 
         let mut first_id: Option<i64> = None;
-        for entry in entries {
-            tx.execute(
-                "INSERT INTO journal \
-         (pid, entry_type, payload) \
-         VALUES (?1, ?2, ?3)",
-                params![
-                    entry.pid.raw() as i64,
-                    entry.entry_type.as_str(),
-                    entry.payload,
-                ],
-            )
-            .map_err(|e| format!("journal insert: {e}"))?;
-            if first_id.is_none() {
-                first_id = Some(tx.last_insert_rowid());
+
+        if hash_chain_enabled {
+            // Fetch the last entry_hash for chain continuity
+            let mut prev_hash: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT entry_hash FROM journal ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .ok();
+
+            for entry in entries {
+                let created_at: String = tx
+                    .query_row("SELECT datetime('now')", [], |row| row.get(0))
+                    .map_err(|e| format!("datetime: {e}"))?;
+                let hash = compute_hash(prev_hash.as_deref(), entry, &created_at);
+
+                tx.execute(
+                    "INSERT INTO journal \
+                     (pid, entry_type, payload, created_at, prev_hash, entry_hash, hash_version) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1)",
+                    params![
+                        entry.pid.raw() as i64,
+                        entry.entry_type.as_str(),
+                        entry.payload,
+                        created_at,
+                        prev_hash,
+                        hash.as_slice(),
+                    ],
+                )
+                .map_err(|e| format!("journal insert: {e}"))?;
+
+                if first_id.is_none() {
+                    first_id = Some(tx.last_insert_rowid());
+                }
+                prev_hash = Some(hash.to_vec());
+            }
+        } else {
+            for entry in entries {
+                tx.execute(
+                    "INSERT INTO journal \
+                     (pid, entry_type, payload) \
+                     VALUES (?1, ?2, ?3)",
+                    params![
+                        entry.pid.raw() as i64,
+                        entry.entry_type.as_str(),
+                        entry.payload,
+                    ],
+                )
+                .map_err(|e| format!("journal insert: {e}"))?;
+                if first_id.is_none() {
+                    first_id = Some(tx.last_insert_rowid());
+                }
             }
         }
 
@@ -200,9 +281,9 @@ impl TurnExecutor {
             if let Some(ref state_blob) = turn.state_snapshot {
                 tx.execute(
                     "INSERT OR REPLACE INTO snapshots \
-           (pid, version, state_blob, \
-            mailbox_cursor, pending_effects) \
-           VALUES (?1, ?2, ?3, ?4, ?5)",
+                     (pid, version, state_blob, \
+                      mailbox_cursor, pending_effects) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
                         turn.pid.raw() as i64,
                         counter as i64,
@@ -213,14 +294,17 @@ impl TurnExecutor {
                 )
                 .map_err(|e| format!("snapshot insert: {e}"))?;
 
-                // Compact journal
-                if let Some(fid) = first_id {
-                    tx.execute(
-                        "DELETE FROM journal \
-             WHERE pid = ?1 AND id < ?2",
-                        params![turn.pid.raw() as i64, fid],
-                    )
-                    .map_err(|e| format!("journal compact: {e}"))?;
+                // Compact journal — skip when hash chain is active
+                // to preserve chain integrity
+                if !hash_chain_enabled {
+                    if let Some(fid) = first_id {
+                        tx.execute(
+                            "DELETE FROM journal \
+                             WHERE pid = ?1 AND id < ?2",
+                            params![turn.pid.raw() as i64, fid],
+                        )
+                        .map_err(|e| format!("journal compact: {e}"))?;
+                    }
                 }
             }
         }
@@ -304,6 +388,18 @@ impl TurnExecutor {
     /// Get the snapshot store (for recovery).
     pub fn snapshot_store(&self) -> &SnapshotStore {
         &self.snapshot_store
+    }
+
+    /// Verify the journal's hash chain integrity.
+    ///
+    /// When `shared_conn` is `Some`, verifies against the shared connection;
+    /// otherwise delegates to the journal's own `verify()`.
+    pub fn verify_journal(&self) -> Result<VerifyReport, String> {
+        if let Some(ref conn) = self.shared_conn {
+            verify_on_connection(conn)
+        } else {
+            self.journal.verify()
+        }
     }
 
     /// Replay journal entries.
@@ -810,5 +906,58 @@ mod tests {
         // TurnStarted + EffectRequested + MessageSent = 3
         let entries = executor.replay_journal(pid, 0).unwrap();
         assert_eq!(entries.len(), 3);
+    }
+
+    // ------ Hash chain atomic commit tests ------
+
+    #[test]
+    fn test_atomic_commit_produces_valid_hash_chain() {
+        let mut executor = TurnExecutor::open_in_memory_with_hash_chain().unwrap();
+        let pid = Pid::from_raw(1);
+
+        for i in 1..=3 {
+            let turn = TurnCommit {
+                pid,
+                turn_id: i,
+                journal_entries: vec![],
+                outbound_messages: vec![],
+                effect_requests: vec![],
+                state_snapshot: Some(format!("state-v{i}").into_bytes()),
+            };
+            executor.commit(&turn).unwrap();
+        }
+
+        let report = executor.verify_journal().unwrap();
+        assert!(report.chain_intact);
+        assert!(report.entries_checked > 0);
+    }
+
+    #[test]
+    fn test_atomic_commit_skips_compaction_when_hash_chain_active() {
+        let mut executor = TurnExecutor::open_in_memory_with_hash_chain()
+            .unwrap()
+            .with_snapshot_interval(2);
+        let pid = Pid::from_raw(1);
+
+        for i in 1..=4 {
+            let turn = TurnCommit {
+                pid,
+                turn_id: i,
+                journal_entries: vec![],
+                outbound_messages: vec![],
+                effect_requests: vec![],
+                state_snapshot: Some(format!("state-v{i}").into_bytes()),
+            };
+            executor.commit(&turn).unwrap();
+        }
+
+        // With hash chain, compaction is skipped — all entries remain
+        let entries = executor.replay_journal(pid, 0).unwrap();
+        assert_eq!(
+            entries.len(),
+            4,
+            "compaction should be skipped, got {} entries",
+            entries.len()
+        );
     }
 }

@@ -532,6 +532,73 @@ impl Journal {
     }
 }
 
+/// Verify the hash chain on an arbitrary connection (e.g. the shared connection
+/// used by TurnExecutor for atomic commits).
+///
+/// Walks the full `journal` table in id order, recomputes each hash, and checks
+/// it against the stored `entry_hash`. Entries with zero-hash are skipped (written
+/// before hash chaining was enabled).
+pub fn verify_on_connection(conn: &Connection) -> Result<VerifyReport, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, pid, entry_type, payload, created_at, prev_hash, entry_hash \
+             FROM journal ORDER BY id",
+        )
+        .map_err(|e| format!("prepare: {e}"))?;
+
+    let mut rows = stmt.query([]).map_err(|e| format!("query: {e}"))?;
+    let mut prev_hash: Option<Vec<u8>> = None;
+    let mut checked = 0u64;
+
+    while let Some(row) = rows.next().map_err(|e| format!("next: {e}"))? {
+        let id: i64 = row.get(0).map_err(|e| format!("get id: {e}"))?;
+        let pid_raw: i64 = row.get(1).map_err(|e| format!("get pid: {e}"))?;
+        let entry_type_str: String = row.get(2).map_err(|e| format!("get type: {e}"))?;
+        let payload: Option<Vec<u8>> = row.get(3).map_err(|e| format!("get payload: {e}"))?;
+        let created_at: String =
+            row.get(4).map_err(|e| format!("get created_at: {e}"))?;
+        let stored_hash: Vec<u8> = row.get(6).map_err(|e| format!("get hash: {e}"))?;
+
+        // Skip zero-hash entries (written without hash chaining)
+        if stored_hash.iter().all(|&b| b == 0) {
+            continue;
+        }
+
+        let entry = JournalEntry {
+            id: Some(id),
+            pid: Pid::from_raw(pid_raw as u64),
+            entry_type: JournalEntryType::from_str(&entry_type_str)
+                .unwrap_or(JournalEntryType::TurnStarted),
+            payload,
+        };
+
+        let expected = compute_hash(prev_hash.as_deref(), &entry, &created_at);
+        if expected.as_slice() != stored_hash.as_slice() {
+            return Err(format!(
+                "chain broken at entry {}: expected {:02x}{:02x}{:02x}{:02x}..., \
+                 got {:02x}{:02x}{:02x}{:02x}...",
+                id,
+                expected[0],
+                expected[1],
+                expected[2],
+                expected[3],
+                stored_hash[0],
+                stored_hash[1],
+                stored_hash[2],
+                stored_hash[3]
+            ));
+        }
+
+        checked += 1;
+        prev_hash = Some(stored_hash);
+    }
+
+    Ok(VerifyReport {
+        entries_checked: checked,
+        chain_intact: true,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
