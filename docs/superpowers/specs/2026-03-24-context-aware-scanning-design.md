@@ -59,7 +59,7 @@ fn extract_scannable_fields(
 ) -> Vec<(String, Vec<u8>)> {
     // If TOML override exists, use it
     if let Some(policy_fields) = field_policy {
-        return extract_by_policy(input, policy_fields);
+        return extract_by_policy(kind, input, policy_fields);
     }
 
     // Hardcoded defaults per EffectKind
@@ -190,7 +190,7 @@ fn extract_scannable_fields(
         }
         // SleepUntil, ObjectFetch, ObjectDelete, Spawn: structural/internal,
         // full payload scan is appropriate. Custom(String): must remain wildcard.
-        _ => vec![("input".into(), serde_json::to_vec(input).unwrap_or_default())],
+        _ => vec![("__root__".into(), serde_json::to_vec(input).unwrap_or_default())],
     }
 }
 
@@ -205,7 +205,14 @@ fn json_value_to_scannable_bytes(value: &serde_json::Value) -> Vec<u8> {
 
 /// Extract fields by TOML-configured policy paths.
 /// Supports simple keys ("prompt") and array wildcards ("messages[].content").
-fn extract_by_policy(input: &serde_json::Value, paths: &[String]) -> Vec<(String, Vec<u8>)> {
+///
+/// Important: overrides preserve effect-specific safety semantics where needed.
+/// For LlmCall, "messages[].content" still means user-role messages only.
+fn extract_by_policy(
+    kind: &EffectKind,
+    input: &serde_json::Value,
+    paths: &[String],
+) -> Vec<(String, Vec<u8>)> {
     let mut fields = vec![];
     for path in paths {
         if path.contains("[]") {
@@ -214,6 +221,12 @@ fn extract_by_policy(input: &serde_json::Value, paths: &[String]) -> Vec<(String
             if parts.len() == 2 {
                 if let Some(arr) = input.get(parts[0]).and_then(|v| v.as_array()) {
                     for (i, item) in arr.iter().enumerate() {
+                        if matches!(kind, EffectKind::LlmCall) && path == "messages[].content" {
+                            let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                            if role != "user" {
+                                continue;
+                            }
+                        }
                         if let Some(v) = item.get(parts[1]) {
                             fields.push((format!("{}[{i}].{}", parts[0], parts[1]), json_value_to_scannable_bytes(v)));
                         }
@@ -360,7 +373,7 @@ enabled = true
 use_defaults = true
 
 [shield.field_policy]
-LlmCall = ["prompt", "messages[].content", "system_prompt"]
+LlmCall = ["prompt", "messages[].content"]
 Http = ["body", "url"]
 DbQuery = ["query"]
 ```
@@ -405,13 +418,14 @@ After: Only `prompt` is scanned → ALLOWED (the SQL example in tools is structu
 - `scan_field()` stamps field_path on findings
 - `scan()` leaves field_path as None (backward compat)
 
-**runtime (6 new tests):**
+**runtime (7 new tests):**
 - `extract_scannable_fields` returns correct fields for LlmCall
 - `extract_scannable_fields` returns correct fields for Http
-- `extract_scannable_fields` falls back to full payload for unknown kind
+- `extract_scannable_fields` falls back to full payload for unknown kind using `__root__`
 - Shield blocks injection in `prompt` field only
 - Shield allows injection in non-scanned field (e.g., `tools`)
 - TOML field_policy override works
+- TOML `LlmCall = ["messages[].content"]` still scans user-role messages only
 - Redaction targets only the matched field, rest of JSON unchanged
 
 ### SchedulerRuntime struct changes
