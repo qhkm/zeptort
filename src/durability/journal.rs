@@ -139,6 +139,13 @@ pub fn compute_hash(prev_hash: Option<&[u8]>, entry: &JournalEntry, created_at: 
     hasher.finalize().into()
 }
 
+/// Report from hash chain verification.
+#[derive(Debug, Clone)]
+pub struct VerifyReport {
+    pub entries_checked: u64,
+    pub chain_intact: bool,
+}
+
 /// SQLite-backed append-only journal for durable turn events.
 pub struct Journal {
     conn: Connection,
@@ -438,6 +445,84 @@ impl Journal {
         }
 
         Ok(())
+    }
+
+    /// Walk the full global hash chain and return a verification report.
+    ///
+    /// Returns `Err(String)` with a description if any link is broken.
+    pub fn verify(&self) -> Result<VerifyReport, String> {
+        self.verify_internal(None)
+    }
+
+    /// Walk the full global hash chain but only count entries belonging to the given pid.
+    ///
+    /// The entire chain is still validated; only the `entries_checked` counter is filtered.
+    pub fn verify_pid(&self, pid: Pid) -> Result<VerifyReport, String> {
+        self.verify_internal(Some(pid))
+    }
+
+    fn verify_internal(&self, filter_pid: Option<Pid>) -> Result<VerifyReport, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, pid, entry_type, payload, created_at, prev_hash, entry_hash \
+                 FROM journal ORDER BY id",
+            )
+            .map_err(|e| format!("prepare: {e}"))?;
+
+        let mut rows = stmt.query([]).map_err(|e| format!("query: {e}"))?;
+        let mut prev_hash: Option<Vec<u8>> = None;
+        let mut checked = 0u64;
+
+        while let Some(row) = rows.next().map_err(|e| format!("next: {e}"))? {
+            let id: i64 = row.get(0).map_err(|e| format!("get id: {e}"))?;
+            let pid_raw: i64 = row.get(1).map_err(|e| format!("get pid: {e}"))?;
+            let entry_type_str: String = row.get(2).map_err(|e| format!("get type: {e}"))?;
+            let payload: Option<Vec<u8>> = row.get(3).map_err(|e| format!("get payload: {e}"))?;
+            let created_at: String =
+                row.get(4).map_err(|e| format!("get created_at: {e}"))?;
+            let stored_hash: Vec<u8> = row.get(6).map_err(|e| format!("get hash: {e}"))?;
+
+            // Skip zero-hash entries (written without hash chaining)
+            if stored_hash.iter().all(|&b| b == 0) {
+                continue;
+            }
+
+            let entry = JournalEntry {
+                id: Some(id),
+                pid: Pid::from_raw(pid_raw as u64),
+                entry_type: JournalEntryType::from_str(&entry_type_str)
+                    .unwrap_or(JournalEntryType::TurnStarted),
+                payload,
+            };
+
+            let expected = compute_hash(prev_hash.as_deref(), &entry, &created_at);
+            if expected.as_slice() != stored_hash.as_slice() {
+                return Err(format!(
+                    "chain broken at entry {}: expected {:02x}{:02x}{:02x}{:02x}..., \
+                     got {:02x}{:02x}{:02x}{:02x}...",
+                    id,
+                    expected[0],
+                    expected[1],
+                    expected[2],
+                    expected[3],
+                    stored_hash[0],
+                    stored_hash[1],
+                    stored_hash[2],
+                    stored_hash[3]
+                ));
+            }
+
+            if filter_pid.is_none() || filter_pid == Some(entry.pid) {
+                checked += 1;
+            }
+            prev_hash = Some(stored_hash);
+        }
+
+        Ok(VerifyReport {
+            entries_checked: checked,
+            chain_intact: true,
+        })
     }
 
     /// Test helper: access the underlying connection for verification queries.
@@ -867,5 +952,124 @@ mod tests {
 
         let hc = Journal::open_in_memory_with_hash_chain().unwrap();
         assert!(hc.hash_chain_enabled());
+    }
+
+    // ---- Verify / verify_pid tests ----
+
+    #[test]
+    fn test_verify_clean_chain() {
+        let journal = Journal::open_in_memory_with_hash_chain().unwrap();
+        let pid = Pid::from_raw(1);
+        journal
+            .append(&JournalEntry::new(
+                pid,
+                JournalEntryType::TurnStarted,
+                None,
+            ))
+            .unwrap();
+        journal
+            .append(&JournalEntry::new(
+                pid,
+                JournalEntryType::MessageSent,
+                None,
+            ))
+            .unwrap();
+        let report = journal.verify().unwrap();
+        assert!(report.chain_intact);
+        assert_eq!(report.entries_checked, 2);
+    }
+
+    #[test]
+    fn test_verify_detects_tampered_payload() {
+        let journal = Journal::open_in_memory_with_hash_chain().unwrap();
+        let pid = Pid::from_raw(1);
+        journal
+            .append(&JournalEntry::new(
+                pid,
+                JournalEntryType::TurnStarted,
+                Some(b"original".to_vec()),
+            ))
+            .unwrap();
+
+        // Tamper: directly modify the payload
+        journal
+            .conn()
+            .execute(
+                "UPDATE journal SET payload = ?1 WHERE id = 1",
+                rusqlite::params![b"tampered".to_vec()],
+            )
+            .unwrap();
+
+        let result = journal.verify();
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("chain broken at entry 1"));
+    }
+
+    #[test]
+    fn test_verify_detects_deleted_entry() {
+        let journal = Journal::open_in_memory_with_hash_chain().unwrap();
+        let pid = Pid::from_raw(1);
+        for _ in 0..3 {
+            journal
+                .append(&JournalEntry::new(
+                    pid,
+                    JournalEntryType::TurnStarted,
+                    None,
+                ))
+                .unwrap();
+        }
+
+        // Delete middle entry
+        journal
+            .conn()
+            .execute("DELETE FROM journal WHERE id = 2", [])
+            .unwrap();
+
+        let result = journal.verify();
+        assert!(result.is_err()); // chain broken because entry 3's prev_hash points to entry 2
+    }
+
+    #[test]
+    fn test_verify_pid_walks_full_chain_filters_report() {
+        let journal = Journal::open_in_memory_with_hash_chain().unwrap();
+        let pid1 = Pid::from_raw(1);
+        let pid2 = Pid::from_raw(2);
+
+        journal
+            .append(&JournalEntry::new(
+                pid1,
+                JournalEntryType::TurnStarted,
+                None,
+            ))
+            .unwrap();
+        journal
+            .append(&JournalEntry::new(
+                pid2,
+                JournalEntryType::TurnStarted,
+                None,
+            ))
+            .unwrap();
+        journal
+            .append(&JournalEntry::new(
+                pid1,
+                JournalEntryType::MessageSent,
+                None,
+            ))
+            .unwrap();
+
+        let report = journal.verify_pid(pid1).unwrap();
+        assert!(report.chain_intact);
+        assert_eq!(report.entries_checked, 2); // only pid1 entries counted
+
+        let report2 = journal.verify_pid(pid2).unwrap();
+        assert_eq!(report2.entries_checked, 1); // only pid2 entry counted
+    }
+
+    #[test]
+    fn test_verify_empty_journal() {
+        let journal = Journal::open_in_memory_with_hash_chain().unwrap();
+        let report = journal.verify().unwrap();
+        assert!(report.chain_intact);
+        assert_eq!(report.entries_checked, 0);
     }
 }
