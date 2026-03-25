@@ -11,6 +11,10 @@ pub mod mailbox;
 pub mod pid;
 pub mod process;
 pub mod registry;
+pub mod shield_policy;
 pub mod supervisor;
+
+#[cfg(feature = "cli")]
+pub mod cli;
 
 pub use behavior::Behavior;
