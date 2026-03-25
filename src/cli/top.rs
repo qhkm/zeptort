@@ -2,7 +2,20 @@ use crate::cli::client::*;
 use std::collections::HashMap;
 
 /// Entry point: fetch data from daemon and print dashboard.
-pub fn run(addr: &str, token: Option<String>, json: bool, _live: bool) {
+pub fn run(addr: &str, token: Option<String>, json: bool, live: bool) {
+    if live {
+        #[cfg(feature = "tui")]
+        {
+            crate::cli::top_tui::run_tui(addr, token);
+            return;
+        }
+        #[cfg(not(feature = "tui"))]
+        {
+            eprintln!("live mode requires --features tui");
+            std::process::exit(1);
+        }
+    }
+
     let client = DaemonClient::new(addr, token);
 
     let processes = match client.processes() {
