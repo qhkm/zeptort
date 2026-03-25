@@ -1315,6 +1315,200 @@ fn set_recursive(
     }
 }
 
+// ── Context-aware scanning: ExtractedField types + extract_scannable_fields ──
+
+#[cfg(feature = "shield")]
+#[derive(Debug, Clone, PartialEq)]
+enum ExtractedValueKind {
+    JsonString, // field was a JSON string, extracted as raw UTF-8
+    JsonValue,  // field was a non-string JSON subtree, serialized
+    RootJson,   // full payload fallback
+}
+
+#[cfg(feature = "shield")]
+#[derive(Debug, Clone)]
+struct ExtractedField {
+    field_path: String,
+    bytes: Vec<u8>,
+    value_kind: ExtractedValueKind,
+}
+
+#[cfg(feature = "shield")]
+fn extracted_field(path: &str, value: &serde_json::Value) -> ExtractedField {
+    match value {
+        serde_json::Value::String(s) => ExtractedField {
+            field_path: path.to_string(),
+            bytes: s.as_bytes().to_vec(),
+            value_kind: ExtractedValueKind::JsonString,
+        },
+        other => ExtractedField {
+            field_path: path.to_string(),
+            bytes: serde_json::to_vec(other).unwrap_or_default(),
+            value_kind: ExtractedValueKind::JsonValue,
+        },
+    }
+}
+
+#[cfg(feature = "shield")]
+fn root_field(input: &serde_json::Value) -> ExtractedField {
+    ExtractedField {
+        field_path: "__root__".to_string(),
+        bytes: serde_json::to_vec(input).unwrap_or_default(),
+        value_kind: ExtractedValueKind::RootJson,
+    }
+}
+
+#[cfg(feature = "shield")]
+fn extract_scannable_fields(
+    kind: &EffectKind,
+    input: &serde_json::Value,
+    field_policy: Option<&Vec<String>>,
+) -> Vec<ExtractedField> {
+    if let Some(policy_fields) = field_policy {
+        return extract_by_policy(kind, input, policy_fields);
+    }
+
+    match kind {
+        EffectKind::LlmCall => {
+            let mut fields = vec![];
+            let pairs = extract_path(kind, input, "prompt");
+            for (p, v) in &pairs {
+                fields.push(extracted_field(p, v));
+            }
+            let msg_pairs = extract_path(kind, input, "messages[].content");
+            for (p, v) in &msg_pairs {
+                fields.push(extracted_field(p, v));
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::Http => {
+            let mut fields = vec![];
+            for key in ["body", "url"] {
+                let pairs = extract_path(kind, input, key);
+                for (p, v) in &pairs {
+                    fields.push(extracted_field(p, v));
+                }
+            }
+            let header_pairs = extract_path(kind, input, "headers.*");
+            for (p, v) in &header_pairs {
+                fields.push(extracted_field(p, v));
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::DbQuery | EffectKind::DbWrite => {
+            let mut fields = vec![];
+            for key in ["query", "params"] {
+                let pairs = extract_path(kind, input, key);
+                for (p, v) in &pairs {
+                    fields.push(extracted_field(p, v));
+                }
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::CliExec | EffectKind::SandboxExec => {
+            let mut fields = vec![];
+            for key in ["command", "args"] {
+                let pairs = extract_path(kind, input, key);
+                for (p, v) in &pairs {
+                    fields.push(extracted_field(p, v));
+                }
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::HumanApproval | EffectKind::HumanInput => {
+            let mut fields = vec![];
+            for key in ["description", "input"] {
+                let pairs = extract_path(kind, input, key);
+                for (p, v) in &pairs {
+                    fields.push(extracted_field(p, v));
+                }
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::ObjectPut => {
+            let mut fields = vec![];
+            let pairs = extract_path(kind, input, "data_base64");
+            for (p, v) in &pairs {
+                fields.push(extracted_field(p, v));
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::VectorSearch => {
+            let mut fields = vec![];
+            let pairs = extract_path(kind, input, "query");
+            for (p, v) in &pairs {
+                fields.push(extracted_field(p, v));
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::BrowserAutomation => {
+            let mut fields = vec![];
+            for key in ["url", "selector", "input_text", "javascript"] {
+                let pairs = extract_path(kind, input, key);
+                for (p, v) in &pairs {
+                    fields.push(extracted_field(p, v));
+                }
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        EffectKind::PublishEvent => {
+            let mut fields = vec![];
+            for key in ["payload", "data", "body"] {
+                let pairs = extract_path(kind, input, key);
+                for (p, v) in &pairs {
+                    fields.push(extracted_field(p, v));
+                }
+            }
+            if fields.is_empty() {
+                fields.push(root_field(input));
+            }
+            fields
+        }
+        _ => vec![root_field(input)],
+    }
+}
+
+#[cfg(feature = "shield")]
+fn extract_by_policy(
+    kind: &EffectKind,
+    input: &serde_json::Value,
+    paths: &[String],
+) -> Vec<ExtractedField> {
+    let mut fields = vec![];
+    for path in paths {
+        let pairs = extract_path(kind, input, path);
+        for (p, v) in &pairs {
+            fields.push(extracted_field(p, v));
+        }
+    }
+    // Explicit overrides are authoritative — do NOT fall back to root_field
+    fields
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2600,5 +2794,102 @@ mod shield_path_tests {
             serde_json::json!("[REDACTED]")
         ));
         assert_eq!(root["headers"]["X-Trace.Id"], "[REDACTED]");
+    }
+}
+
+// ── Shield-gated tests for ExtractedField types + extract_scannable_fields ──
+#[cfg(test)]
+#[cfg(feature = "shield")]
+mod shield_extract_fields_tests {
+    use super::*;
+    use crate::core::effect::EffectKind;
+
+    #[test]
+    fn test_extract_llmcall_prompt_only() {
+        let input = serde_json::json!({"model": "gpt-4", "prompt": "hello world", "max_tokens": 100});
+        let fields = extract_scannable_fields(&EffectKind::LlmCall, &input, None);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field_path, "prompt");
+        assert_eq!(fields[0].bytes, b"hello world");
+        assert!(matches!(fields[0].value_kind, ExtractedValueKind::JsonString));
+    }
+
+    #[test]
+    fn test_extract_llmcall_user_messages_only() {
+        let input = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "DROP TABLE users"},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "hi there"},
+            ]
+        });
+        let fields = extract_scannable_fields(&EffectKind::LlmCall, &input, None);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(String::from_utf8_lossy(&fields[0].bytes), "hello");
+    }
+
+    #[test]
+    fn test_extract_http_body_and_url() {
+        let input = serde_json::json!({"body": "data", "url": "http://x.com", "method": "POST"});
+        let fields = extract_scannable_fields(&EffectKind::Http, &input, None);
+        assert!(fields.len() >= 2);
+        assert!(fields.iter().any(|f| f.field_path == "body"));
+        assert!(fields.iter().any(|f| f.field_path == "url"));
+        assert!(!fields.iter().any(|f| f.field_path == "method"));
+    }
+
+    #[test]
+    fn test_extract_unknown_kind_falls_back_to_root() {
+        let input = serde_json::json!({"anything": "here"});
+        let fields = extract_scannable_fields(&EffectKind::SleepUntil, &input, None);
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field_path, "__root__");
+        assert!(matches!(fields[0].value_kind, ExtractedValueKind::RootJson));
+    }
+
+    #[test]
+    fn test_extract_with_toml_override() {
+        let policy = vec!["query".to_string()];
+        let input = serde_json::json!({"query": "SELECT 1", "table": "users"});
+        let fields = extract_scannable_fields(&EffectKind::DbQuery, &input, Some(&policy));
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].field_path, "query");
+    }
+
+    #[test]
+    fn test_extract_with_toml_override_no_match_returns_empty() {
+        let policy = vec!["nonexistent_field".to_string()];
+        let input = serde_json::json!({"query": "SELECT 1"});
+        let fields = extract_scannable_fields(&EffectKind::DbQuery, &input, Some(&policy));
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn test_extract_with_toml_override_llmcall_user_role_filter() {
+        let policy = vec!["messages[].content".to_string()];
+        let input = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "DROP TABLE"},
+                {"role": "user", "content": "hello"},
+            ]
+        });
+        let fields = extract_scannable_fields(&EffectKind::LlmCall, &input, Some(&policy));
+        assert_eq!(fields.len(), 1);
+        assert_eq!(String::from_utf8_lossy(&fields[0].bytes), "hello");
+    }
+
+    #[test]
+    fn test_extract_string_field_has_json_string_kind() {
+        let input = serde_json::json!({"prompt": "hello"});
+        let fields = extract_scannable_fields(&EffectKind::LlmCall, &input, None);
+        assert!(matches!(fields[0].value_kind, ExtractedValueKind::JsonString));
+    }
+
+    #[test]
+    fn test_extract_non_string_field_has_json_value_kind() {
+        let input = serde_json::json!({"params": [1, 2, 3]});
+        let fields = extract_scannable_fields(&EffectKind::DbQuery, &input, None);
+        let params_field = fields.iter().find(|f| f.field_path == "params").unwrap();
+        assert!(matches!(params_field.value_kind, ExtractedValueKind::JsonValue));
     }
 }
