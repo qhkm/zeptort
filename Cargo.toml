@@ -31,7 +31,7 @@ reqwest = { version = "0.12", features = ["json", "stream", "blocking"] }
 sha2 = "0.10"
 base64 = "0.22"
 axum = "0.8"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 toml = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 zeptocapsule = { path = "../zeptocapsule" }
