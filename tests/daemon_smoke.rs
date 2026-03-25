@@ -350,9 +350,9 @@ async fn test_metrics_endpoint() {
         .await
         .unwrap();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    // All counters start at 0
-    assert_eq!(json["processes_spawned"], 0);
-    assert_eq!(json["effects_dispatched"], 0);
+    // All counters start at 0 — keys use dot notation from metrics snapshot
+    assert_eq!(json["processes.spawned"], 0);
+    assert_eq!(json["effects.dispatched"], 0);
 }
 
 #[tokio::test]

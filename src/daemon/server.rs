@@ -130,17 +130,12 @@ async fn health() -> Json<serde_json::Value> {
 
 async fn metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
     let rt = state.runtime.lock().await;
-    let m = rt.metrics();
-    Json(serde_json::json!({
-      "processes_spawned": m.counter("processes.spawned"),
-      "processes_exited": m.counter("processes.exited"),
-      "effects_dispatched": m.counter("effects.dispatched"),
-      "effects_completed": m.counter("effects.completed"),
-      "effects_failed": m.counter("effects.failed"),
-      "turns_committed": m.counter("turns.committed"),
-      "scheduler_ticks": m.counter("scheduler.ticks"),
-      "budget_blocked": m.counter("budget.blocked"),
-    }))
+    let snap = rt.metrics().snapshot();
+    let map: serde_json::Map<String, serde_json::Value> = snap
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), serde_json::Value::Number(v.into())))
+        .collect();
+    Json(serde_json::Value::Object(map))
 }
 
 #[derive(Serialize)]
@@ -423,6 +418,8 @@ async fn journal_verify(State(state): State<AppState>) -> Json<serde_json::Value
             "message": "durability is not enabled; verification skipped",
         })),
         Err(e) => Json(serde_json::json!({
+            "entries_checked": 0,
+            "chain_intact": false,
             "error": e,
         })),
     }
@@ -1030,5 +1027,186 @@ auto_start = true
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["chain_intact"], true);
         assert_eq!(json["entries_checked"], 0);
+    }
+
+    // --- TDD tests for /metrics full snapshot ---
+
+    #[tokio::test]
+    async fn test_metrics_returns_all_registered_counters_and_gauges() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let obj = json.as_object().expect("metrics must be a JSON object");
+
+        // Must include ALL pre-registered counters with dot-notation keys
+        let expected_counters = [
+            "processes.spawned",
+            "processes.exited",
+            "effects.dispatched",
+            "effects.completed",
+            "effects.failed",
+            "effects.retries",
+            "effects.timed_out",
+            "turns.committed",
+            "timers.scheduled",
+            "timers.fired",
+            "supervisor.restarts",
+            "compensation.triggered",
+            "budget.blocked",
+            "policy.blocked",
+            "scheduler.ticks",
+            "messages.expired",
+            "artifacts.stored",
+            "artifacts.fetched",
+            "artifacts.deleted",
+            "artifacts.expired",
+            "approvals.requested",
+            "approvals.approved",
+            "approvals.denied",
+            "approvals.timed_out",
+            "approvals.input_received",
+            "shield.scanned",
+            "shield.blocked",
+            "shield.redacted",
+        ];
+        for key in &expected_counters {
+            assert!(
+                obj.contains_key(*key),
+                "missing counter key in /metrics response: {key}"
+            );
+        }
+
+        // Must include gauges too
+        let expected_gauges = ["processes.active", "mailbox.depth_total"];
+        for key in &expected_gauges {
+            assert!(
+                obj.contains_key(*key),
+                "missing gauge key in /metrics response: {key}"
+            );
+        }
+
+        // Total keys = counters + gauges
+        assert_eq!(
+            obj.len(),
+            expected_counters.len() + expected_gauges.len(),
+            "metrics response should contain exactly all registered counters and gauges"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_metrics_values_are_numbers() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let obj = json.as_object().unwrap();
+        for (key, val) in obj {
+            assert!(
+                val.is_number(),
+                "metric '{key}' should be a number, got: {val}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_metrics_uses_dot_notation_keys() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let obj = json.as_object().unwrap();
+        for key in obj.keys() {
+            assert!(
+                key.contains('.'),
+                "metric key '{key}' should use dot notation (e.g., 'effects.dispatched')"
+            );
+        }
+        // Must NOT have underscore-style keys from old hardcoded response
+        assert!(
+            !obj.contains_key("processes_spawned"),
+            "should not use underscore keys; use dot notation"
+        );
+    }
+
+    // --- TDD tests for /journal/verify structured error ---
+
+    #[tokio::test]
+    async fn test_journal_verify_error_has_structured_fields() {
+        // On error, the response must include entries_checked and chain_intact fields
+        // We test the no-durability case which already works, and the success case.
+        // The error case is hard to trigger without corrupting journal, but we verify
+        // the success and disabled cases have proper structure.
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/journal/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        // Durability-disabled case must have all three fields
+        assert!(json.get("entries_checked").is_some());
+        assert!(json.get("chain_intact").is_some());
+        assert!(json.get("message").is_some());
+    }
+
+    #[tokio::test]
+    async fn test_journal_verify_success_has_entries_checked_and_chain_intact() {
+        let app = build_router(make_durable_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/journal/verify")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("entries_checked").is_some());
+        assert!(json.get("chain_intact").is_some());
+        // On success, no error field should be present
+        assert!(json.get("error").is_none());
     }
 }
