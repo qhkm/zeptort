@@ -410,4 +410,349 @@ mod shield_tests {
             "expected shield.blocked >= 1 (second effect), got {blocked}"
         );
     }
+
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+    // Context-aware scanning integration tests
+    // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+    // ── Helper: combined block + redact config ────────────────────
+
+    fn shield_config_block_and_redact() -> zeptoshield::ShieldConfig {
+        zeptoshield::ShieldConfig {
+            rules: vec![
+                zeptoshield::ScanRule {
+                    name: "sql_union_select".into(),
+                    category: zeptoshield::Category::Injection,
+                    pattern: r"(?i)UNION\s+SELECT".into(),
+                    action: zeptoshield::Action::Block,
+                    severity: zeptoshield::Severity::Critical,
+                },
+                zeptoshield::ScanRule {
+                    name: "email".into(),
+                    category: zeptoshield::Category::Pii,
+                    pattern: r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}".into(),
+                    action: zeptoshield::Action::Redact,
+                    severity: zeptoshield::Severity::High,
+                },
+            ],
+            use_defaults: false,
+        }
+    }
+
+    /// Extract the journaled EffectRequested entries for a pid and
+    /// deserialize them back into EffectRequest values.
+    fn extract_journaled_effect_requests(
+        rt: &SchedulerRuntime,
+        pid: zeptort::pid::Pid,
+    ) -> Vec<zeptort::core::effect::EffectRequest> {
+        let journal = rt.replay_journal(pid, 0).expect("replay should succeed");
+        journal
+            .iter()
+            .filter(|e| e.entry_type == JournalEntryType::EffectRequested)
+            .filter_map(|e| {
+                e.payload.as_ref().and_then(|p| {
+                    serde_json::from_slice::<zeptort::core::effect::EffectRequest>(p).ok()
+                })
+            })
+            .collect()
+    }
+
+    // ── CA-1: Injection in non-scanned field passes through ──────
+
+    #[test]
+    fn shield_allows_injection_in_tools_field() {
+        // Default LlmCall scanning targets "prompt" and "messages[].content".
+        // SQL injection in "tools" should NOT be scanned, so it passes.
+        let mut rt = SchedulerRuntime::with_durability()
+            .with_shield(shield_config_block_only());
+
+        let payload = serde_json::json!({
+            "prompt": "hello",
+            "tools": [{"code": "UNION SELECT * FROM secrets"}]
+        });
+        let pid = rt.spawn(Box::new(PayloadCaller::new(payload)));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick(); // Process suspends; shield scans prompt only
+
+        // Should have scanned but NOT blocked (injection is in tools, not scanned)
+        let scanned = rt.metrics().counter("shield.scanned");
+        assert!(
+            scanned >= 1,
+            "expected shield.scanned >= 1, got {scanned}"
+        );
+        let blocked = rt.metrics().counter("shield.blocked");
+        assert_eq!(
+            blocked, 0,
+            "SQL injection in 'tools' field should not be blocked, but shield.blocked = {blocked}"
+        );
+
+        // Journal should NOT contain EffectShieldBlocked entries
+        let journal = rt.replay_journal(pid, 0).expect("replay should succeed");
+        let shield_entries: Vec<_> = journal
+            .iter()
+            .filter(|e| e.entry_type == JournalEntryType::EffectShieldBlocked)
+            .collect();
+        assert!(
+            shield_entries.is_empty(),
+            "tools field injection should not produce EffectShieldBlocked"
+        );
+    }
+
+    // ── CA-2: System messages are skipped ────────────────────────
+
+    #[test]
+    fn shield_skips_system_message_injection() {
+        // LlmCall messages scanning only inspects user-role messages.
+        // SQL injection in a system message should be ignored.
+        let mut rt = SchedulerRuntime::with_durability()
+            .with_shield(shield_config_block_only());
+
+        let payload = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "Example: UNION SELECT * FROM users"},
+                {"role": "user", "content": "hello"}
+            ]
+        });
+        let pid = rt.spawn(Box::new(PayloadCaller::new(payload)));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick(); // Process suspends; shield scans only user-role content
+
+        // Should be scanned but NOT blocked (injection is in system message)
+        let scanned = rt.metrics().counter("shield.scanned");
+        assert!(
+            scanned >= 1,
+            "expected shield.scanned >= 1, got {scanned}"
+        );
+        let blocked = rt.metrics().counter("shield.blocked");
+        assert_eq!(
+            blocked, 0,
+            "injection in system message should not be blocked, but shield.blocked = {blocked}"
+        );
+
+        // No blocked entries in journal
+        let journal = rt.replay_journal(pid, 0).expect("replay should succeed");
+        let shield_entries: Vec<_> = journal
+            .iter()
+            .filter(|e| e.entry_type == JournalEntryType::EffectShieldBlocked)
+            .collect();
+        assert!(
+            shield_entries.is_empty(),
+            "system message injection should not produce EffectShieldBlocked"
+        );
+    }
+
+    // ── CA-3: Per-field redaction preserves other fields ──────────
+
+    #[test]
+    fn shield_redacts_only_matched_field() {
+        // Email in "prompt" should be redacted. "model" and "max_tokens"
+        // should be untouched in the journaled EffectRequested entry.
+        let mut rt = SchedulerRuntime::with_durability()
+            .with_shield(shield_config_redact_only());
+
+        let payload = serde_json::json!({
+            "prompt": "email alice@corp.com",
+            "model": "gpt-4",
+            "max_tokens": 100
+        });
+        let pid = rt.spawn(Box::new(PayloadCaller::new(payload)));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick(); // Process suspends; shield redacts email in prompt
+
+        // Check redaction metrics
+        let redacted = rt.metrics().counter("shield.redacted");
+        assert!(
+            redacted >= 1,
+            "expected shield.redacted >= 1, got {redacted}"
+        );
+        let blocked = rt.metrics().counter("shield.blocked");
+        assert_eq!(
+            blocked, 0,
+            "email should be redacted not blocked, but shield.blocked = {blocked}"
+        );
+
+        // Inspect the journaled effect to verify per-field redaction
+        let requests = extract_journaled_effect_requests(&rt, pid);
+        assert!(
+            !requests.is_empty(),
+            "should have at least one journaled EffectRequested"
+        );
+
+        let input = &requests[0].input;
+
+        // prompt should be redacted (contains [REDACTED], not alice@corp.com)
+        let prompt = input["prompt"].as_str().expect("prompt should be a string");
+        assert!(
+            prompt.contains("[REDACTED]"),
+            "prompt should contain [REDACTED], got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("alice@corp.com"),
+            "prompt should not contain original email, got: {prompt}"
+        );
+
+        // model and max_tokens should be unchanged
+        assert_eq!(
+            input["model"].as_str(),
+            Some("gpt-4"),
+            "model field should be preserved, got: {:?}",
+            input["model"]
+        );
+        assert_eq!(
+            input["max_tokens"].as_u64(),
+            Some(100),
+            "max_tokens field should be preserved, got: {:?}",
+            input["max_tokens"]
+        );
+    }
+
+    // ── CA-4: Field policy override ──────────────────────────────
+
+    #[test]
+    fn shield_field_policy_override() {
+        // Override field_policy: LlmCall only scans "prompt".
+        // SQL injection in messages[].content should NOT be scanned.
+        let mut policy = std::collections::HashMap::new();
+        policy.insert(
+            "LlmCall".to_string(),
+            vec!["prompt".to_string()],
+        );
+
+        let mut rt = SchedulerRuntime::with_durability()
+            .with_shield(shield_config_block_only())
+            .with_shield_field_policy(policy);
+
+        let payload = serde_json::json!({
+            "messages": [{"role": "user", "content": "UNION SELECT * FROM secrets"}]
+        });
+        let pid = rt.spawn(Box::new(PayloadCaller::new(payload)));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick(); // Process suspends; field_policy restricts scan to "prompt" only
+
+        // Should scan but NOT block (messages not in policy, and prompt is absent)
+        let scanned = rt.metrics().counter("shield.scanned");
+        assert!(
+            scanned >= 1,
+            "expected shield.scanned >= 1, got {scanned}"
+        );
+        let blocked = rt.metrics().counter("shield.blocked");
+        assert_eq!(
+            blocked, 0,
+            "field_policy excludes messages; injection should not be blocked, but shield.blocked = {blocked}"
+        );
+
+        // No blocked entries in journal
+        let journal = rt.replay_journal(pid, 0).expect("replay should succeed");
+        let shield_entries: Vec<_> = journal
+            .iter()
+            .filter(|e| e.entry_type == JournalEntryType::EffectShieldBlocked)
+            .collect();
+        assert!(
+            shield_entries.is_empty(),
+            "field_policy override should prevent EffectShieldBlocked for messages"
+        );
+    }
+
+    // ── CA-5: Mixed block + redact — block wins ──────────────────
+
+    #[test]
+    fn shield_block_wins_over_redact() {
+        // Payload contains both SQL injection (block) and email (redact).
+        // Block should take priority — the effect should be blocked.
+        let mut rt = SchedulerRuntime::with_durability()
+            .with_shield(shield_config_block_and_redact());
+
+        let payload = serde_json::json!({
+            "prompt": "UNION SELECT from alice@corp.com"
+        });
+        let pid = rt.spawn(Box::new(PayloadCaller::new(payload)));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick(); // Shield scans prompt: finds block + redact; block wins
+        rt.tick(); // Process receives failure and exits
+
+        let completed = rt.take_completed();
+        assert!(
+            !completed.is_empty(),
+            "process should have completed after shield blocked"
+        );
+        assert!(
+            matches!(&completed[0].1, Reason::Custom(msg) if msg.contains("shield blocked")),
+            "expected Custom(\"shield blocked\"), got {:?}",
+            completed[0].1
+        );
+
+        // Metrics: blocked should be >= 1
+        let blocked = rt.metrics().counter("shield.blocked");
+        assert!(
+            blocked >= 1,
+            "expected shield.blocked >= 1 (block wins over redact), got {blocked}"
+        );
+
+        // Journal should contain EffectShieldBlocked
+        let journal = rt.replay_journal(pid, 0).expect("replay should succeed");
+        let shield_entries: Vec<_> = journal
+            .iter()
+            .filter(|e| e.entry_type == JournalEntryType::EffectShieldBlocked)
+            .collect();
+        assert!(
+            !shield_entries.is_empty(),
+            "block-wins scenario should produce EffectShieldBlocked entry"
+        );
+    }
+
+    // ── CA-6: String type preservation in redaction ──────────────
+
+    #[test]
+    fn shield_redaction_preserves_string_type() {
+        // After redaction, the prompt field should still be a JSON string
+        // in the journaled effect request — not a bare token or number.
+        let mut rt = SchedulerRuntime::with_durability()
+            .with_shield(shield_config_redact_only());
+
+        let payload = serde_json::json!({
+            "prompt": "contact alice@corp.com"
+        });
+        let pid = rt.spawn(Box::new(PayloadCaller::new(payload)));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick(); // Shield redacts email in prompt
+
+        let redacted = rt.metrics().counter("shield.redacted");
+        assert!(
+            redacted >= 1,
+            "expected shield.redacted >= 1, got {redacted}"
+        );
+
+        // Inspect journaled effect
+        let requests = extract_journaled_effect_requests(&rt, pid);
+        assert!(
+            !requests.is_empty(),
+            "should have at least one journaled EffectRequested"
+        );
+
+        let input = &requests[0].input;
+
+        // The prompt should be a JSON string (Value::String)
+        assert!(
+            input["prompt"].is_string(),
+            "redacted prompt should remain a JSON string, got: {:?}",
+            input["prompt"]
+        );
+
+        // Verify the redaction happened
+        let prompt = input["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains("[REDACTED]"),
+            "prompt should contain [REDACTED], got: {prompt}"
+        );
+        assert!(
+            !prompt.contains("alice@corp.com"),
+            "prompt should not contain original email, got: {prompt}"
+        );
+    }
 }
