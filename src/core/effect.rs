@@ -51,6 +51,32 @@ pub enum EffectKind {
     Custom(String),
 }
 
+impl EffectKind {
+    /// Returns a stable string identifier for this effect kind,
+    /// suitable for use as a policy/config key.
+    pub fn policy_key(&self) -> &str {
+        match self {
+            Self::LlmCall => "LlmCall",
+            Self::Http => "Http",
+            Self::DbQuery => "DbQuery",
+            Self::DbWrite => "DbWrite",
+            Self::CliExec => "CliExec",
+            Self::SandboxExec => "SandboxExec",
+            Self::BrowserAutomation => "BrowserAutomation",
+            Self::PublishEvent => "PublishEvent",
+            Self::HumanApproval => "HumanApproval",
+            Self::HumanInput => "HumanInput",
+            Self::SleepUntil => "SleepUntil",
+            Self::Spawn => "Spawn",
+            Self::ObjectFetch => "ObjectFetch",
+            Self::ObjectPut => "ObjectPut",
+            Self::ObjectDelete => "ObjectDelete",
+            Self::VectorSearch => "VectorSearch",
+            Self::Custom(_) => "Custom",
+        }
+    }
+}
+
 /// Backoff strategy for effect retries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BackoffKind {
@@ -368,6 +394,27 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let deser: EffectState = serde_json::from_str(&json).unwrap();
         assert_eq!(deser, s);
+    }
+
+    #[test]
+    fn test_policy_key_stable_strings() {
+        assert_eq!(EffectKind::LlmCall.policy_key(), "LlmCall");
+        assert_eq!(EffectKind::Http.policy_key(), "Http");
+        assert_eq!(EffectKind::DbQuery.policy_key(), "DbQuery");
+        assert_eq!(EffectKind::DbWrite.policy_key(), "DbWrite");
+        assert_eq!(EffectKind::CliExec.policy_key(), "CliExec");
+        assert_eq!(EffectKind::SandboxExec.policy_key(), "SandboxExec");
+        assert_eq!(EffectKind::BrowserAutomation.policy_key(), "BrowserAutomation");
+        assert_eq!(EffectKind::PublishEvent.policy_key(), "PublishEvent");
+        assert_eq!(EffectKind::HumanApproval.policy_key(), "HumanApproval");
+        assert_eq!(EffectKind::HumanInput.policy_key(), "HumanInput");
+        assert_eq!(EffectKind::SleepUntil.policy_key(), "SleepUntil");
+        assert_eq!(EffectKind::Spawn.policy_key(), "Spawn");
+        assert_eq!(EffectKind::ObjectFetch.policy_key(), "ObjectFetch");
+        assert_eq!(EffectKind::ObjectPut.policy_key(), "ObjectPut");
+        assert_eq!(EffectKind::ObjectDelete.policy_key(), "ObjectDelete");
+        assert_eq!(EffectKind::VectorSearch.policy_key(), "VectorSearch");
+        assert_eq!(EffectKind::Custom("anything".into()).policy_key(), "Custom");
     }
 
     #[test]
