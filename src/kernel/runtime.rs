@@ -79,6 +79,8 @@ pub struct SchedulerRuntime {
     metrics: Metrics,
     #[cfg(feature = "shield")]
     shield: Option<zeptoshield::ShieldConfig>,
+    #[cfg(feature = "shield")]
+    shield_field_policy: Option<std::collections::HashMap<String, Vec<String>>>,
 }
 
 fn persisted_artifact_count(result: &EffectResult) -> u64 {
@@ -125,6 +127,8 @@ impl SchedulerRuntime {
             metrics: Metrics::new(),
             #[cfg(feature = "shield")]
             shield: None,
+            #[cfg(feature = "shield")]
+            shield_field_policy: None,
         }
     }
 
@@ -189,6 +193,8 @@ impl SchedulerRuntime {
             metrics: Metrics::new(),
             #[cfg(feature = "shield")]
             shield: None,
+            #[cfg(feature = "shield")]
+            shield_field_policy: None,
         })
     }
 
@@ -270,6 +276,17 @@ impl SchedulerRuntime {
         self
     }
 
+    /// Configure per-effect-kind field scanning policy.
+    ///
+    /// Keys are `EffectKind::policy_key()` strings (e.g. `"LlmCall"`),
+    /// values are lists of field paths to scan (e.g. `["prompt", "messages[].content"]`).
+    /// When set, only the listed fields are scanned for that effect kind.
+    #[cfg(feature = "shield")]
+    pub fn with_shield_field_policy(mut self, policy: std::collections::HashMap<String, Vec<String>>) -> Self {
+        self.shield_field_policy = Some(policy);
+        self
+    }
+
     /// Set max reductions per process per tick.
     pub fn with_max_reductions(mut self, max: u32) -> Self {
         self.engine = self.engine.with_max_reductions(max);
@@ -326,32 +343,97 @@ impl SchedulerRuntime {
         let mut i = 0;
 
         while i < effects.len() {
-            let payload_bytes = serde_json::to_vec(&effects[i].1.input).unwrap_or_default();
-            let result = zeptoshield::scan(&payload_bytes, shield);
-            self.metrics.inc("shield.scanned");
-            match result.decision {
-                zeptoshield::Decision::Deny(_) => {
-                    self.metrics.inc("shield.blocked");
-                    let (pid, req) = effects.remove(i);
-                    blocked.entry(pid).or_default().push(req);
+            // Look up field policy for this effect kind
+            let field_policy = self
+                .shield_field_policy
+                .as_ref()
+                .and_then(|fp| fp.get(effects[i].1.kind.policy_key()));
+            let extracted = extract_scannable_fields(
+                &effects[i].1.kind,
+                &effects[i].1.input,
+                field_policy.map(|v| v.as_ref()),
+            );
+
+            let mut _all_findings = vec![];
+            let mut has_block = false;
+            let mut redact_fields: Vec<(&ExtractedField, Vec<u8>)> = vec![];
+
+            for field in &extracted {
+                let result =
+                    zeptoshield::scan_field(&field.bytes, shield, &field.field_path);
+                match &result.decision {
+                    zeptoshield::Decision::Deny(_) => has_block = true,
+                    zeptoshield::Decision::Redacted(sanitized) => {
+                        redact_fields.push((field, sanitized.clone()));
+                    }
+                    zeptoshield::Decision::Allow => {}
                 }
-                zeptoshield::Decision::Redacted(new_payload) => {
-                    match serde_json::from_slice(&new_payload) {
-                        Ok(sanitized) => {
-                            effects[i].1.input = sanitized;
-                            self.metrics.inc("shield.redacted");
-                            i += 1;
+                _all_findings.extend(result.findings);
+            }
+
+            self.metrics.inc("shield.scanned");
+
+            if has_block {
+                self.metrics.inc("shield.blocked");
+                let (pid, req) = effects.remove(i);
+                blocked.entry(pid).or_default().push(req);
+            } else if !redact_fields.is_empty() {
+                let mut input = effects[i].1.input.clone();
+                let mut redact_failed = false;
+                for (field, sanitized) in &redact_fields {
+                    if matches!(field.value_kind, ExtractedValueKind::RootJson) {
+                        // __root__ fallback: replace entire input
+                        if let Ok(val) =
+                            serde_json::from_slice::<serde_json::Value>(sanitized)
+                        {
+                            input = val;
+                        } else {
+                            redact_failed = true;
+                            break;
                         }
-                        Err(_) => {
-                            self.metrics.inc("shield.blocked");
-                            let (pid, req) = effects.remove(i);
-                            blocked.entry(pid).or_default().push(req);
+                    } else {
+                        // Per-field: preserve original type
+                        let replacement = match field.value_kind {
+                            ExtractedValueKind::JsonString => {
+                                match String::from_utf8(sanitized.clone()) {
+                                    Ok(s) => serde_json::Value::String(s),
+                                    Err(_) => {
+                                        redact_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ExtractedValueKind::JsonValue => {
+                                match serde_json::from_slice::<serde_json::Value>(
+                                    sanitized,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        redact_failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            ExtractedValueKind::RootJson => unreachable!(),
+                        };
+                        if !set_json_field(&mut input, &field.field_path, replacement)
+                        {
+                            redact_failed = true;
+                            break;
                         }
                     }
                 }
-                zeptoshield::Decision::Allow => {
+                if redact_failed {
+                    self.metrics.inc("shield.blocked");
+                    let (pid, req) = effects.remove(i);
+                    blocked.entry(pid).or_default().push(req);
+                } else {
+                    effects[i].1.input = input;
+                    self.metrics.inc("shield.redacted");
                     i += 1;
                 }
+            } else {
+                i += 1;
             }
         }
 
