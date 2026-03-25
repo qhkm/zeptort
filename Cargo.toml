@@ -27,7 +27,7 @@ futures = "0.3"
 crossbeam-deque = "0.8"
 crossbeam-channel = "0.5"
 rusqlite = { version = "0.31", features = ["bundled"] }
-reqwest = { version = "0.12", features = ["json", "stream"] }
+reqwest = { version = "0.12", features = ["json", "stream", "blocking"] }
 sha2 = "0.10"
 base64 = "0.22"
 axum = "0.8"
@@ -36,11 +36,15 @@ toml = "0.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 zeptocapsule = { path = "../zeptocapsule" }
 zeptoshield = { path = "../zeptoshield", optional = true }
+ratatui = { version = "0.29", optional = true }
+crossterm = { version = "0.28", optional = true }
 
 [features]
 default = []
 integration_tests = []
 shield = ["dep:zeptoshield"]
+cli = []
+tui = ["dep:ratatui", "dep:crossterm"]
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "test-util"] }
