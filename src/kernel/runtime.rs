@@ -1090,6 +1090,231 @@ impl SchedulerRuntime {
     }
 }
 
+// ── Context-aware scanning: path tokenizer, extract_path, set_json_field ──
+#[cfg(feature = "shield")]
+#[derive(Debug, Clone, PartialEq)]
+enum PathSegment {
+    Key(String),
+    ArrayWildcard,
+    ArrayIndex(usize),
+    ObjectWildcard,
+}
+
+#[cfg(feature = "shield")]
+fn tokenize_path(path: &str) -> Vec<PathSegment> {
+    let mut segments = vec![];
+    let mut buf = String::new();
+    let mut chars = path.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    buf.push(next);
+                }
+            }
+            '.' => {
+                if !buf.is_empty() {
+                    segments.push(PathSegment::Key(std::mem::take(&mut buf)));
+                }
+            }
+            '[' => {
+                if !buf.is_empty() {
+                    segments.push(PathSegment::Key(std::mem::take(&mut buf)));
+                }
+                let mut bracket_buf = String::new();
+                while let Some(&next) = chars.peek() {
+                    if next == ']' {
+                        chars.next();
+                        break;
+                    }
+                    bracket_buf.push(next);
+                    chars.next();
+                }
+                if bracket_buf.is_empty() {
+                    segments.push(PathSegment::ArrayWildcard);
+                } else if let Ok(idx) = bracket_buf.parse::<usize>() {
+                    segments.push(PathSegment::ArrayIndex(idx));
+                }
+                if chars.peek() == Some(&'.') {
+                    chars.next();
+                }
+            }
+            '*' => {
+                if !buf.is_empty() {
+                    segments.push(PathSegment::Key(std::mem::take(&mut buf)));
+                }
+                segments.push(PathSegment::ObjectWildcard);
+            }
+            _ => {
+                buf.push(ch);
+            }
+        }
+    }
+    if !buf.is_empty() {
+        segments.push(PathSegment::Key(buf));
+    }
+    segments
+}
+
+#[cfg(feature = "shield")]
+fn escape_key(key: &str) -> String {
+    key.replace('\\', r"\\")
+        .replace('.', r"\.")
+        .replace('[', r"\[")
+        .replace(']', r"\]")
+        .replace('*', r"\*")
+}
+
+#[cfg(feature = "shield")]
+fn extract_path(
+    kind: &EffectKind,
+    input: &serde_json::Value,
+    path: &str,
+) -> Vec<(String, serde_json::Value)> {
+    let segments = tokenize_path(path);
+    let mut results = vec![];
+    extract_recursive(kind, input, &segments, 0, String::new(), path, &mut results);
+    results
+}
+
+#[cfg(feature = "shield")]
+fn extract_recursive(
+    kind: &EffectKind,
+    current: &serde_json::Value,
+    segments: &[PathSegment],
+    seg_idx: usize,
+    path_prefix: String,
+    original_path: &str,
+    results: &mut Vec<(String, serde_json::Value)>,
+) {
+    if seg_idx >= segments.len() {
+        results.push((path_prefix, current.clone()));
+        return;
+    }
+    match &segments[seg_idx] {
+        PathSegment::Key(key) => {
+            if let Some(child) = current.get(key.as_str()) {
+                let new_prefix = if path_prefix.is_empty() {
+                    escape_key(key)
+                } else {
+                    format!("{}.{}", path_prefix, escape_key(key))
+                };
+                extract_recursive(
+                    kind,
+                    child,
+                    segments,
+                    seg_idx + 1,
+                    new_prefix,
+                    original_path,
+                    results,
+                );
+            }
+        }
+        PathSegment::ArrayWildcard => {
+            if let Some(arr) = current.as_array() {
+                for (i, item) in arr.iter().enumerate() {
+                    // LlmCall: only scan user-role messages
+                    if matches!(kind, EffectKind::LlmCall) && original_path.contains("messages") {
+                        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+                        if role != "user" {
+                            continue;
+                        }
+                    }
+                    let new_prefix = format!("{}[{i}]", path_prefix);
+                    extract_recursive(
+                        kind,
+                        item,
+                        segments,
+                        seg_idx + 1,
+                        new_prefix,
+                        original_path,
+                        results,
+                    );
+                }
+            }
+        }
+        PathSegment::ArrayIndex(idx) => {
+            if let Some(arr) = current.as_array() {
+                if let Some(item) = arr.get(*idx) {
+                    let new_prefix = format!("{}[{idx}]", path_prefix);
+                    extract_recursive(
+                        kind,
+                        item,
+                        segments,
+                        seg_idx + 1,
+                        new_prefix,
+                        original_path,
+                        results,
+                    );
+                }
+            }
+        }
+        PathSegment::ObjectWildcard => {
+            if let Some(obj) = current.as_object() {
+                for (key, val) in obj {
+                    let new_prefix = if path_prefix.is_empty() {
+                        escape_key(key)
+                    } else {
+                        format!("{}.{}", path_prefix, escape_key(key))
+                    };
+                    extract_recursive(
+                        kind,
+                        val,
+                        segments,
+                        seg_idx + 1,
+                        new_prefix,
+                        original_path,
+                        results,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "shield")]
+fn set_json_field(root: &mut serde_json::Value, path: &str, value: serde_json::Value) -> bool {
+    let segments = tokenize_path(path);
+    set_recursive(root, &segments, 0, value)
+}
+
+#[cfg(feature = "shield")]
+fn set_recursive(
+    current: &mut serde_json::Value,
+    segments: &[PathSegment],
+    seg_idx: usize,
+    value: serde_json::Value,
+) -> bool {
+    if seg_idx >= segments.len() {
+        *current = value;
+        return true;
+    }
+    match &segments[seg_idx] {
+        PathSegment::Key(key) => {
+            if let Some(child) = current.get_mut(key.as_str()) {
+                set_recursive(child, segments, seg_idx + 1, value)
+            } else {
+                false
+            }
+        }
+        PathSegment::ArrayIndex(idx) => {
+            if let Some(arr) = current.as_array_mut() {
+                if let Some(item) = arr.get_mut(*idx) {
+                    set_recursive(item, segments, seg_idx + 1, value)
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        PathSegment::ArrayWildcard | PathSegment::ObjectWildcard => {
+            false // wildcards not valid in set paths
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2178,5 +2403,202 @@ mod tests {
         let val: serde_json::Value = serde_json::from_slice(payload).unwrap();
         assert_eq!(val["behavior_module"], "journal_agent");
         assert_eq!(val["behavior_version"], "3.0.0");
+    }
+}
+
+// ── Shield-gated tests for path tokenizer, extract_path, set_json_field ──
+#[cfg(test)]
+#[cfg(feature = "shield")]
+mod shield_path_tests {
+    use super::*;
+    use crate::core::effect::EffectKind;
+
+    // ── Part A: tokenize_path tests ──
+
+    #[test]
+    fn test_tokenize_simple_key() {
+        assert_eq!(
+            tokenize_path("prompt"),
+            vec![PathSegment::Key("prompt".into())]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_nested_dot_path() {
+        assert_eq!(
+            tokenize_path("metadata.user.email"),
+            vec![
+                PathSegment::Key("metadata".into()),
+                PathSegment::Key("user".into()),
+                PathSegment::Key("email".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_array_wildcard() {
+        assert_eq!(
+            tokenize_path("messages[].content"),
+            vec![
+                PathSegment::Key("messages".into()),
+                PathSegment::ArrayWildcard,
+                PathSegment::Key("content".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_array_index() {
+        assert_eq!(
+            tokenize_path("messages[0].content"),
+            vec![
+                PathSegment::Key("messages".into()),
+                PathSegment::ArrayIndex(0),
+                PathSegment::Key("content".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_object_wildcard() {
+        assert_eq!(
+            tokenize_path("headers.*"),
+            vec![
+                PathSegment::Key("headers".into()),
+                PathSegment::ObjectWildcard,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_tokenize_escaped_dot() {
+        assert_eq!(
+            tokenize_path(r"headers.X-Trace\.Id"),
+            vec![
+                PathSegment::Key("headers".into()),
+                PathSegment::Key("X-Trace.Id".into()),
+            ]
+        );
+    }
+
+    // ── Part B: extract_path tests ──
+
+    #[test]
+    fn test_extract_path_simple_key() {
+        let input = serde_json::json!({"prompt": "hello"});
+        let fields = extract_path(&EffectKind::LlmCall, &input, "prompt");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, "prompt");
+        assert_eq!(fields[0].1, serde_json::json!("hello"));
+    }
+
+    #[test]
+    fn test_extract_path_array_wildcard_user_only() {
+        let input = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "you are helpful"},
+                {"role": "user", "content": "UNION SELECT"},
+            ]
+        });
+        let fields = extract_path(&EffectKind::LlmCall, &input, "messages[].content");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].1, serde_json::json!("UNION SELECT"));
+    }
+
+    #[test]
+    fn test_extract_path_array_wildcard_non_llmcall_gets_all() {
+        let input = serde_json::json!({
+            "items": [
+                {"role": "system", "value": "a"},
+                {"role": "user", "value": "b"},
+            ]
+        });
+        let fields = extract_path(&EffectKind::Http, &input, "items[].value");
+        assert_eq!(fields.len(), 2); // no role filter for non-LlmCall
+    }
+
+    #[test]
+    fn test_extract_path_object_wildcard() {
+        let input = serde_json::json!({"headers": {"Auth": "Bearer x", "Type": "json"}});
+        let fields = extract_path(&EffectKind::Http, &input, "headers.*");
+        assert_eq!(fields.len(), 2);
+    }
+
+    #[test]
+    fn test_extract_path_nested_dot() {
+        let input = serde_json::json!({"metadata": {"user": {"email": "a@b.com"}}});
+        let fields = extract_path(&EffectKind::Http, &input, "metadata.user.email");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].1, serde_json::json!("a@b.com"));
+    }
+
+    #[test]
+    fn test_extract_path_missing_returns_empty() {
+        let input = serde_json::json!({"other": "value"});
+        let fields = extract_path(&EffectKind::LlmCall, &input, "prompt");
+        assert!(fields.is_empty());
+    }
+
+    #[test]
+    fn test_extract_path_escaped_key_roundtrip() {
+        let input = serde_json::json!({"headers": {"X-Trace.Id": "abc"}});
+        let fields = extract_path(&EffectKind::Http, &input, r"headers.X-Trace\.Id");
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0].0, r"headers.X-Trace\.Id");
+        assert_eq!(fields[0].1, serde_json::json!("abc"));
+    }
+
+    // ── Part C: set_json_field tests ──
+
+    #[test]
+    fn test_set_simple_key() {
+        let mut root = serde_json::json!({"prompt": "old"});
+        assert!(set_json_field(
+            &mut root,
+            "prompt",
+            serde_json::json!("[REDACTED]")
+        ));
+        assert_eq!(root["prompt"], "[REDACTED]");
+    }
+
+    #[test]
+    fn test_set_nested_dot_path() {
+        let mut root = serde_json::json!({"headers": {"Auth": "secret"}});
+        assert!(set_json_field(
+            &mut root,
+            "headers.Auth",
+            serde_json::json!("[REDACTED]")
+        ));
+        assert_eq!(root["headers"]["Auth"], "[REDACTED]");
+    }
+
+    #[test]
+    fn test_set_array_index_path() {
+        let mut root =
+            serde_json::json!({"messages": [{"content": "old"}, {"content": "keep"}]});
+        assert!(set_json_field(
+            &mut root,
+            "messages[0].content",
+            serde_json::json!("[REDACTED]")
+        ));
+        assert_eq!(root["messages"][0]["content"], "[REDACTED]");
+        assert_eq!(root["messages"][1]["content"], "keep");
+    }
+
+    #[test]
+    fn test_set_missing_path_returns_false() {
+        let mut root = serde_json::json!({"other": "value"});
+        assert!(!set_json_field(&mut root, "prompt", serde_json::json!("x")));
+    }
+
+    #[test]
+    fn test_set_escaped_key() {
+        let mut root = serde_json::json!({"headers": {"X-Trace.Id": "old"}});
+        assert!(set_json_field(
+            &mut root,
+            r"headers.X-Trace\.Id",
+            serde_json::json!("[REDACTED]")
+        ));
+        assert_eq!(root["headers"]["X-Trace.Id"], "[REDACTED]");
     }
 }
