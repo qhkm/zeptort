@@ -20,6 +20,8 @@ pub struct ShieldSection {
     pub use_defaults: bool,
     #[serde(default)]
     pub rules: Vec<ShieldRuleConfig>,
+    #[serde(default)]
+    pub field_policy: Option<HashMap<String, Vec<String>>>,
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -201,6 +203,14 @@ impl DaemonConfig {
                 }
             }
         }
+
+        // Validate shield.field_policy if present
+        if let Some(shield) = &self.shield {
+            if let Some(ref fp) = shield.field_policy {
+                Self::validate_field_policy(fp)?;
+            }
+        }
+
         Ok(())
     }
 
@@ -217,6 +227,79 @@ impl DaemonConfig {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         Self::from_toml(&content)
+    }
+
+    /// Valid effect-kind names for field_policy keys.
+    const VALID_EFFECT_KINDS: &'static [&'static str] = &[
+        "LlmCall",
+        "Http",
+        "DbQuery",
+        "DbWrite",
+        "CliExec",
+        "SandboxExec",
+        "BrowserAutomation",
+        "PublishEvent",
+        "HumanApproval",
+        "HumanInput",
+        "SleepUntil",
+        "Spawn",
+        "ObjectFetch",
+        "ObjectPut",
+        "ObjectDelete",
+        "VectorSearch",
+        "Custom",
+    ];
+
+    /// Validate a field_policy map.
+    fn validate_field_policy(fp: &HashMap<String, Vec<String>>) -> Result<(), String> {
+        for (kind, paths) in fp {
+            // Check that the key is a known EffectKind
+            if !Self::VALID_EFFECT_KINDS.contains(&kind.as_str()) {
+                return Err(format!(
+                    "field_policy: unknown effect kind '{}'. Valid kinds: {}",
+                    kind,
+                    Self::VALID_EFFECT_KINDS.join(", ")
+                ));
+            }
+
+            // Check for duplicate paths
+            let mut seen = std::collections::HashSet::new();
+            for path in paths {
+                if !seen.insert(path.as_str()) {
+                    return Err(format!(
+                        "field_policy: duplicate path '{}' for effect kind '{}'",
+                        path, kind
+                    ));
+                }
+            }
+
+            // Check for ancestor/descendant overlap
+            // Split each path by '.' and check if any path is a prefix of another
+            let segments: Vec<Vec<&str>> = paths
+                .iter()
+                .map(|p| p.split('.').collect::<Vec<&str>>())
+                .collect();
+
+            for i in 0..segments.len() {
+                for j in 0..segments.len() {
+                    if i == j {
+                        continue;
+                    }
+                    let shorter = &segments[i];
+                    let longer = &segments[j];
+                    if shorter.len() < longer.len()
+                        && longer.starts_with(shorter.as_slice())
+                    {
+                        return Err(format!(
+                            "field_policy: overlapping paths '{}' and '{}' for effect kind '{}' \
+                             (ancestor/descendant overlap)",
+                            paths[i], paths[j], kind
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -445,5 +528,107 @@ bind = "127.0.0.1:9090"
 "#;
         let config = DaemonConfig::from_toml(toml_str).unwrap();
         assert!(config.shield.is_none());
+    }
+
+    #[test]
+    fn test_parse_field_policy() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+LlmCall = ["prompt", "messages[].content"]
+Http = ["body", "url", "headers.Authorization"]
+DbQuery = ["query"]
+"#;
+        let config = DaemonConfig::from_toml(toml_str).unwrap();
+        let shield = config.shield.unwrap();
+        let fp = shield.field_policy.unwrap();
+        assert_eq!(fp.get("LlmCall").unwrap().len(), 2);
+        assert_eq!(fp.get("Http").unwrap().len(), 3);
+    }
+
+    #[test]
+    fn test_parse_config_without_field_policy() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+"#;
+        let config = DaemonConfig::from_toml(toml_str).unwrap();
+        assert!(config.shield.unwrap().field_policy.is_none());
+    }
+
+    #[test]
+    fn test_validate_unknown_effect_kind_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+FakeKind = ["prompt"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("FakeKind"));
+    }
+
+    #[test]
+    fn test_validate_duplicate_paths_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+LlmCall = ["prompt", "prompt"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("duplicate"));
+    }
+
+    #[test]
+    fn test_validate_overlapping_paths_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+Http = ["headers", "headers.Authorization"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("overlap"));
+    }
+
+    #[test]
+    fn test_validate_valid_policy_passes() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+LlmCall = ["prompt", "messages[].content"]
+Http = ["body", "url"]
+"#;
+        let config = DaemonConfig::from_toml(toml_str);
+        assert!(config.is_ok());
     }
 }
