@@ -75,3 +75,30 @@
 - **A3:** DONE — Effect state machine for recovery (EffectState enum + ReactorMessage + journal + recovery)
 - **G6:** DONE — Human approval gateway (ApprovalStore, reactor handlers, HTTP endpoints, timeout enforcement)
 - **G1:** Multi-node clustering
+
+### Tier 5 — AVM Parity (completed 2026-03-26)
+
+| # | Feature | Status | Details |
+|---|---------|--------|---------|
+| AVM1 | Content inspection (zeptoshield) | DONE | 39 patterns, RegexSet, block/redact/warn, Luhn validation |
+| AVM2 | Hash-chained audit log | DONE | SHA-256 chain, verify(), atomic commit path, migration |
+| AVM3 | Context-aware scanning | DONE | Per-EffectKind field extraction, user-role filter, typed redaction, TOML field_policy |
+| AVM4 | CLI dashboard | DONE | `zeptort top` (one-shot + JSON + live TUI), `zeptort audit` |
+
+### Tier 6 — Next priorities
+
+| # | Feature | Status | Effort | Notes |
+|---|---------|--------|--------|-------|
+| N1 | Per-process budget | NOT DONE | Medium | Refactor global BudgetGate → per-Pid tracking, expose in dashboard |
+| N2 | Multi-node clustering | NOT DONE | Large | Phase 3 from original roadmap (G1) |
+| N3 | `/status/summary` endpoint | NOT DONE | Medium | Tier 2 dashboard: per-process turns/effects/restarts |
+| N4 | Web dashboard | NOT DONE | Medium | Browser-based alternative to `zeptort top --live` |
+| N5 | CliExec/SandboxExec workers | NOT DONE | Medium | Wire ZeptoCapsule into reactor for real sandbox execution (X5) |
+
+### Tier 7 — Strategic / Research (not yet needed)
+
+| # | Feature | Status | Notes |
+|---|---------|--------|-------|
+| R1 | ZK proofs of agent execution | NOT DONE | AVM claims 6 proof systems + 25 opcodes. No market demand yet — revisit when agent-to-agent trust is needed. Would use risc0/sp1. |
+| R2 | External audit anchoring | NOT DONE | Periodic hash publish to immutable store (S3, blockchain). Upgrades hash chain from self-consistency to true tamper-evidence. |
+| R3 | Signed audit logs | NOT DONE | Public key signatures on journal commits. Proves provenance, not just integrity. |
