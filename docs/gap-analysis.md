@@ -76,13 +76,13 @@
 - **G6:** DONE — Human approval gateway (ApprovalStore, reactor handlers, HTTP endpoints, timeout enforcement)
 - **G1:** Multi-node clustering
 
-### Tier 5 — AVM Parity (completed 2026-03-26)
+### Tier 5 — AVM Parity (completed 2026-04-08)
 
 | # | Feature | Status | Details |
 |---|---------|--------|---------|
 | AVM1 | Content inspection (zeptoshield) | DONE | 39 patterns, RegexSet, block/redact/warn, Luhn validation |
 | AVM2 | Hash-chained audit log | DONE | SHA-256 chain, verify(), atomic commit path, migration |
-| AVM3 | Context-aware scanning | DONE | Per-EffectKind field extraction, user-role filter, typed redaction, TOML field_policy |
+| AVM3 | Context-aware scanning | DONE | Per-EffectKind field extraction, user-role filter, typed redaction, TOML field_policy, field-path audit in journal (commit c1003e5) |
 | AVM4 | CLI dashboard | DONE | `zeptort top` (one-shot + JSON + live TUI), `zeptort audit` |
 
 ### Tier 6 — Next priorities
