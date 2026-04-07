@@ -19,8 +19,10 @@
 //! - attached terminal / PTY / `run --attach` (Phase 5)
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
 /// Restart behavior for an external process.
@@ -249,6 +251,249 @@ impl ExternalProcessRecord {
     }
 }
 
+/// SQLite-backed registry of supervised external processes.
+///
+/// One row per named external process. Survives daemon restart so `status`
+/// queries remain meaningful and recovery can decide what to do with rows
+/// that were marked `Running`/`Halting` when the daemon last shut down.
+///
+/// Schema:
+///
+/// ```sql
+/// CREATE TABLE IF NOT EXISTS external_processes (
+///     name             TEXT PRIMARY KEY,
+///     command          TEXT NOT NULL,
+///     args_json        TEXT NOT NULL,
+///     cwd              TEXT NOT NULL,
+///     state            TEXT NOT NULL,
+///     restart_policy   TEXT NOT NULL,
+///     max_restarts     INTEGER NOT NULL,
+///     restart_count    INTEGER NOT NULL DEFAULT 0,
+///     pid              INTEGER,
+///     started_at_ms    INTEGER,
+///     exited_at_ms     INTEGER,
+///     exit_code        INTEGER,
+///     signal           INTEGER,
+///     log_file         TEXT NOT NULL
+/// );
+/// ```
+pub struct ExternalProcessRegistry {
+    conn: Mutex<Connection>,
+}
+
+impl ExternalProcessRegistry {
+    /// Open or create a registry at the given SQLite path. Pass `":memory:"`
+    /// for an in-memory database (used by tests).
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self, String> {
+        let path = db_path.as_ref();
+        let conn = if path == Path::new(":memory:") {
+            Connection::open_in_memory().map_err(|e| format!("open in-memory: {e}"))?
+        } else {
+            Connection::open(path).map_err(|e| format!("open {}: {e}", path.display()))?
+        };
+        Self::ensure_schema(&conn)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn ensure_schema(conn: &Connection) -> Result<(), String> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS external_processes (
+                name             TEXT PRIMARY KEY,
+                command          TEXT NOT NULL,
+                args_json        TEXT NOT NULL,
+                cwd              TEXT NOT NULL,
+                state            TEXT NOT NULL,
+                restart_policy   TEXT NOT NULL,
+                max_restarts     INTEGER NOT NULL,
+                restart_count    INTEGER NOT NULL DEFAULT 0,
+                pid              INTEGER,
+                started_at_ms    INTEGER,
+                exited_at_ms     INTEGER,
+                exit_code        INTEGER,
+                signal           INTEGER,
+                log_file         TEXT NOT NULL
+            );",
+        )
+        .map_err(|e| format!("create external_processes table: {e}"))
+    }
+
+    /// Insert a new record or replace an existing one with the same name.
+    pub fn upsert(&self, record: &ExternalProcessRecord) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
+        let args_json = serde_json::to_string(&record.args)
+            .map_err(|e| format!("serialize args: {e}"))?;
+        conn.execute(
+            "INSERT INTO external_processes
+                (name, command, args_json, cwd, state, restart_policy, max_restarts,
+                 restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             ON CONFLICT(name) DO UPDATE SET
+                command        = excluded.command,
+                args_json      = excluded.args_json,
+                cwd            = excluded.cwd,
+                state          = excluded.state,
+                restart_policy = excluded.restart_policy,
+                max_restarts   = excluded.max_restarts,
+                restart_count  = excluded.restart_count,
+                pid            = excluded.pid,
+                started_at_ms  = excluded.started_at_ms,
+                exited_at_ms   = excluded.exited_at_ms,
+                exit_code      = excluded.exit_code,
+                signal         = excluded.signal,
+                log_file       = excluded.log_file",
+            params![
+                record.name,
+                record.command,
+                args_json,
+                record.cwd.to_string_lossy(),
+                record.state.as_str(),
+                record.restart_policy.to_string(),
+                record.max_restarts,
+                record.restart_count,
+                record.pid,
+                record.started_at_ms.map(|v| v as i64),
+                record.exited_at_ms.map(|v| v as i64),
+                record.exit_code,
+                record.signal,
+                record.log_file.to_string_lossy(),
+            ],
+        )
+        .map_err(|e| format!("upsert external process: {e}"))?;
+        Ok(())
+    }
+
+    /// Look up a record by name.
+    pub fn get_by_name(&self, name: &str) -> Result<Option<ExternalProcessRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, command, args_json, cwd, state, restart_policy, max_restarts,
+                        restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file
+                 FROM external_processes WHERE name = ?1",
+            )
+            .map_err(|e| format!("prepare get_by_name: {e}"))?;
+        let mut rows = stmt
+            .query(params![name])
+            .map_err(|e| format!("query get_by_name: {e}"))?;
+        if let Some(row) = rows.next().map_err(|e| format!("get_by_name row: {e}"))? {
+            Ok(Some(row_to_record(row)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// List all records ordered by name.
+    pub fn list(&self) -> Result<Vec<ExternalProcessRecord>, String> {
+        let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, command, args_json, cwd, state, restart_policy, max_restarts,
+                        restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file
+                 FROM external_processes ORDER BY name",
+            )
+            .map_err(|e| format!("prepare list: {e}"))?;
+        let mut rows = stmt.query([]).map_err(|e| format!("query list: {e}"))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| format!("list row: {e}"))? {
+            out.push(row_to_record(row)?);
+        }
+        Ok(out)
+    }
+
+    /// Delete a record by name. Returns true if a row was deleted.
+    pub fn delete(&self, name: &str) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
+        let n = conn
+            .execute("DELETE FROM external_processes WHERE name = ?1", params![name])
+            .map_err(|e| format!("delete external process: {e}"))?;
+        Ok(n > 0)
+    }
+
+    /// Recovery sweep: any record currently marked as `Starting`, `Running`,
+    /// or `Halting` is treated as orphaned (its child PID is no longer
+    /// reachable) and force-marked as `Exited` with a daemon-recovery signal.
+    /// Returns the names of records that were swept.
+    pub fn sweep_active_to_exited(&self, now_ms: u64) -> Result<Vec<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
+        // Use a sentinel signal value to mark daemon-recovery cleanup distinct
+        // from real signal-kills. We use -1 (not a valid POSIX signal number).
+        const RECOVERY_SIGNAL: i32 = -1;
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM external_processes
+                 WHERE state IN ('starting', 'running', 'halting')",
+            )
+            .map_err(|e| format!("prepare sweep query: {e}"))?;
+        let mut rows = stmt.query([]).map_err(|e| format!("sweep query: {e}"))?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| format!("sweep row: {e}"))? {
+            let name: String = row.get(0).map_err(|e| format!("sweep get name: {e}"))?;
+            names.push(name);
+        }
+        drop(rows);
+        drop(stmt);
+        for name in &names {
+            conn.execute(
+                "UPDATE external_processes
+                 SET state = 'exited', exited_at_ms = ?1, signal = ?2
+                 WHERE name = ?3",
+                params![now_ms as i64, RECOVERY_SIGNAL, name],
+            )
+            .map_err(|e| format!("sweep update: {e}"))?;
+        }
+        Ok(names)
+    }
+}
+
+fn row_to_record(row: &rusqlite::Row<'_>) -> Result<ExternalProcessRecord, String> {
+    let name: String = row.get("name").map_err(|e| format!("name: {e}"))?;
+    let command: String = row.get("command").map_err(|e| format!("command: {e}"))?;
+    let args_json: String = row.get("args_json").map_err(|e| format!("args_json: {e}"))?;
+    let args: Vec<String> =
+        serde_json::from_str(&args_json).map_err(|e| format!("decode args: {e}"))?;
+    let cwd: String = row.get("cwd").map_err(|e| format!("cwd: {e}"))?;
+    let state_str: String = row.get("state").map_err(|e| format!("state: {e}"))?;
+    let state = ExternalProcessState::from_str(&state_str)
+        .ok_or_else(|| format!("unknown state '{state_str}'"))?;
+    let policy_str: String = row
+        .get("restart_policy")
+        .map_err(|e| format!("restart_policy: {e}"))?;
+    let restart_policy: ExternalRestartPolicy =
+        policy_str.parse().map_err(|e: String| e)?;
+    let max_restarts: u32 = row.get("max_restarts").map_err(|e| format!("max_restarts: {e}"))?;
+    let restart_count: u32 = row
+        .get("restart_count")
+        .map_err(|e| format!("restart_count: {e}"))?;
+    let pid: Option<u32> = row.get("pid").map_err(|e| format!("pid: {e}"))?;
+    let started_at_ms: Option<i64> = row
+        .get("started_at_ms")
+        .map_err(|e| format!("started_at_ms: {e}"))?;
+    let exited_at_ms: Option<i64> = row
+        .get("exited_at_ms")
+        .map_err(|e| format!("exited_at_ms: {e}"))?;
+    let exit_code: Option<i32> = row.get("exit_code").map_err(|e| format!("exit_code: {e}"))?;
+    let signal: Option<i32> = row.get("signal").map_err(|e| format!("signal: {e}"))?;
+    let log_file: String = row.get("log_file").map_err(|e| format!("log_file: {e}"))?;
+    Ok(ExternalProcessRecord {
+        name,
+        command,
+        args,
+        cwd: PathBuf::from(cwd),
+        state,
+        restart_policy,
+        max_restarts,
+        restart_count,
+        pid,
+        started_at_ms: started_at_ms.map(|v| v as u64),
+        exited_at_ms: exited_at_ms.map(|v| v as u64),
+        exit_code,
+        signal,
+        log_file: PathBuf::from(log_file),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +699,145 @@ mod tests {
         r.mark_running(1, 1_000);
         r.mark_exited(Some(0), None, 3_000);
         assert_eq!(r.uptime_ms(99_999), 2_000);
+    }
+
+    // ---- ExternalProcessRegistry ----
+
+    fn open_test_registry() -> ExternalProcessRegistry {
+        ExternalProcessRegistry::open(":memory:").expect("open in-memory registry")
+    }
+
+    #[test]
+    fn registry_upsert_then_get_round_trip() {
+        let reg = open_test_registry();
+        let mut record =
+            ExternalProcessRecord::new(&sample_spec(), PathBuf::from("/tmp/zeptoclaw.log"));
+        record.mark_running(4321, 1_700_000_000_000);
+        reg.upsert(&record).unwrap();
+        let fetched = reg.get_by_name("zeptoclaw").unwrap().unwrap();
+        assert_eq!(fetched.name, "zeptoclaw");
+        assert_eq!(fetched.command, "echo");
+        assert_eq!(fetched.args, vec!["hello".to_string()]);
+        assert_eq!(fetched.state, ExternalProcessState::Running);
+        assert_eq!(fetched.pid, Some(4321));
+        assert_eq!(fetched.started_at_ms, Some(1_700_000_000_000));
+        assert_eq!(fetched.restart_policy, ExternalRestartPolicy::OnFailure);
+        assert_eq!(fetched.max_restarts, 3);
+    }
+
+    #[test]
+    fn registry_upsert_replaces_on_same_name() {
+        let reg = open_test_registry();
+        let mut record =
+            ExternalProcessRecord::new(&sample_spec(), PathBuf::from("/tmp/zeptoclaw.log"));
+        reg.upsert(&record).unwrap();
+        record.mark_running(1, 100);
+        reg.upsert(&record).unwrap();
+        record.mark_exited(Some(0), None, 200);
+        reg.upsert(&record).unwrap();
+        let fetched = reg.get_by_name("zeptoclaw").unwrap().unwrap();
+        assert_eq!(fetched.state, ExternalProcessState::Exited);
+        assert_eq!(fetched.exit_code, Some(0));
+        // Still one row.
+        assert_eq!(reg.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn registry_get_returns_none_for_unknown() {
+        let reg = open_test_registry();
+        assert!(reg.get_by_name("nonexistent").unwrap().is_none());
+    }
+
+    #[test]
+    fn registry_list_orders_by_name() {
+        let reg = open_test_registry();
+        let names = ["charlie", "alpha", "bravo"];
+        for name in &names {
+            let mut spec = sample_spec();
+            spec.name = (*name).into();
+            let record =
+                ExternalProcessRecord::new(&spec, PathBuf::from(format!("/tmp/{name}.log")));
+            reg.upsert(&record).unwrap();
+        }
+        let listed = reg.list().unwrap();
+        assert_eq!(
+            listed.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha", "bravo", "charlie"]
+        );
+    }
+
+    #[test]
+    fn registry_delete_removes_row() {
+        let reg = open_test_registry();
+        let record =
+            ExternalProcessRecord::new(&sample_spec(), PathBuf::from("/tmp/zeptoclaw.log"));
+        reg.upsert(&record).unwrap();
+        assert!(reg.delete("zeptoclaw").unwrap());
+        assert!(reg.get_by_name("zeptoclaw").unwrap().is_none());
+        // Second delete returns false.
+        assert!(!reg.delete("zeptoclaw").unwrap());
+    }
+
+    #[test]
+    fn registry_sweep_marks_active_records_as_exited() {
+        let reg = open_test_registry();
+        // Three records in different states.
+        let mut running = ExternalProcessRecord::new(
+            &ExternalProcessSpec {
+                name: "running".into(),
+                ..sample_spec()
+            },
+            PathBuf::from("/tmp/r.log"),
+        );
+        running.mark_running(1, 100);
+        let mut halting = ExternalProcessRecord::new(
+            &ExternalProcessSpec {
+                name: "halting".into(),
+                ..sample_spec()
+            },
+            PathBuf::from("/tmp/h.log"),
+        );
+        halting.mark_running(2, 100);
+        halting.mark_halting();
+        let mut exited = ExternalProcessRecord::new(
+            &ExternalProcessSpec {
+                name: "exited".into(),
+                ..sample_spec()
+            },
+            PathBuf::from("/tmp/e.log"),
+        );
+        exited.mark_running(3, 100);
+        exited.mark_exited(Some(0), None, 200);
+        let starting = ExternalProcessRecord::new(
+            &ExternalProcessSpec {
+                name: "starting".into(),
+                ..sample_spec()
+            },
+            PathBuf::from("/tmp/s.log"),
+        );
+
+        reg.upsert(&running).unwrap();
+        reg.upsert(&halting).unwrap();
+        reg.upsert(&exited).unwrap();
+        reg.upsert(&starting).unwrap();
+
+        let swept = reg.sweep_active_to_exited(9999).unwrap();
+        let mut swept_sorted = swept.clone();
+        swept_sorted.sort();
+        assert_eq!(swept_sorted, vec!["halting", "running", "starting"]);
+
+        // Already-exited record untouched.
+        let still_exited = reg.get_by_name("exited").unwrap().unwrap();
+        assert_eq!(still_exited.state, ExternalProcessState::Exited);
+        assert_eq!(still_exited.exit_code, Some(0));
+        assert_eq!(still_exited.signal, None);
+
+        // Swept records: state=Exited, exited_at=9999, signal=-1 (recovery sentinel).
+        for name in ["running", "halting", "starting"] {
+            let r = reg.get_by_name(name).unwrap().unwrap();
+            assert_eq!(r.state, ExternalProcessState::Exited);
+            assert_eq!(r.exited_at_ms, Some(9999));
+            assert_eq!(r.signal, Some(-1));
+        }
     }
 }
