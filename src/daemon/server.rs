@@ -91,6 +91,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/mcp/sse", get(mcp::sse))
         .route("/approvals", get(list_approvals))
         .route("/approvals/{id}/resolve", post(resolve_approval))
+        // External process supervision (Phase 1 of Agent VM).
+        .route("/agents/external", post(spawn_external_agent))
+        .route("/agents/external", get(list_external_agents))
+        .route("/agents/external/{name}", get(get_external_agent))
+        .route("/agents/external/{name}/halt", post(halt_external_agent))
+        .route("/agents/external/kill", post(kill_all_external_agents))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_bearer_auth,
@@ -98,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/ping", get(ping))
         .merge(protected)
         .with_state(state)
 }
@@ -538,6 +545,212 @@ fn stop_named_agent(rt: &mut SchedulerRuntime, managed_state: &mut ManagedAgentS
         managed_state.pid_to_name.remove(&pid);
         let _ = rt.kill(pid);
     }
+}
+
+// ===========================================================================
+// External agent (Phase 1 of Agent VM)
+// ===========================================================================
+
+#[derive(Deserialize)]
+struct ExternalSpawnBody {
+    name: String,
+    command: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    restart_policy: Option<String>,
+    #[serde(default)]
+    max_restarts: Option<u32>,
+    #[serde(default)]
+    env: Option<HashMap<String, String>>,
+}
+
+#[derive(Serialize)]
+struct ExternalSpawnResponse {
+    name: String,
+    pid: u32,
+    state: &'static str,
+    log_file: String,
+}
+
+#[derive(Serialize)]
+struct ExternalAgentSummary {
+    name: String,
+    state: String,
+    pid: Option<u32>,
+    command: String,
+    args: Vec<String>,
+    restart_policy: String,
+    restart_count: u32,
+    max_restarts: u32,
+    started_at_ms: Option<u64>,
+    exited_at_ms: Option<u64>,
+    exit_code: Option<i32>,
+    signal: Option<i32>,
+    uptime_ms: u64,
+    log_file: String,
+}
+
+impl ExternalAgentSummary {
+    fn from_record(record: &crate::daemon::external_process::ExternalProcessRecord) -> Self {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            name: record.name.clone(),
+            state: record.state.as_str().to_string(),
+            pid: record.pid,
+            command: record.command.clone(),
+            args: record.args.clone(),
+            restart_policy: record.restart_policy.to_string(),
+            restart_count: record.restart_count,
+            max_restarts: record.max_restarts,
+            started_at_ms: record.started_at_ms,
+            exited_at_ms: record.exited_at_ms,
+            exit_code: record.exit_code,
+            signal: record.signal,
+            uptime_ms: record.uptime_ms(now_ms),
+            log_file: record.log_file.to_string_lossy().into_owned(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ExternalAgentDetail {
+    #[serde(flatten)]
+    summary: ExternalAgentSummary,
+    recent_log_lines: Vec<String>,
+}
+
+async fn spawn_external_agent(
+    State(state): State<AppState>,
+    body: Result<Json<ExternalSpawnBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<ExternalSpawnResponse> {
+    let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
+    let policy = match body.restart_policy.as_deref() {
+        None | Some("") => crate::daemon::external_process::ExternalRestartPolicy::OnFailure,
+        Some(other) => other
+            .parse()
+            .map_err(|e: String| ApiError::new("bad_request", e))?,
+    };
+    let cwd = body
+        .cwd
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let spec = crate::daemon::external_process::ExternalProcessSpec {
+        name: body.name,
+        command: body.command,
+        args: body.args,
+        cwd,
+        restart_policy: policy,
+        max_restarts: body.max_restarts.unwrap_or(3),
+        env: body.env.unwrap_or_default(),
+    };
+    let outcome = state
+        .external_processes
+        .spawn(spec)
+        .await
+        .map_err(|e| ApiError::new("conflict", e))?;
+    Ok(Json(ExternalSpawnResponse {
+        name: outcome.name,
+        pid: outcome.pid,
+        state: "running",
+        log_file: outcome.log_file.to_string_lossy().into_owned(),
+    }))
+}
+
+async fn list_external_agents(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<ExternalAgentSummary>> {
+    let records = state
+        .external_processes
+        .registry()
+        .list()
+        .map_err(|e| ApiError::new("internal_error", e))?;
+    Ok(Json(
+        records
+            .iter()
+            .map(ExternalAgentSummary::from_record)
+            .collect(),
+    ))
+}
+
+async fn get_external_agent(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<ExternalAgentDetail> {
+    let record = state
+        .external_processes
+        .registry()
+        .get_by_name(&name)
+        .map_err(|e| ApiError::new("internal_error", e))?
+        .ok_or_else(|| ApiError::new("not_found", format!("external agent '{name}' not found")))?;
+    let recent_log_lines = read_tail_lines(&record.log_file, 20).unwrap_or_default();
+    Ok(Json(ExternalAgentDetail {
+        summary: ExternalAgentSummary::from_record(&record),
+        recent_log_lines,
+    }))
+}
+
+#[derive(Serialize)]
+struct ExternalHaltResponse {
+    halted: bool,
+}
+
+async fn halt_external_agent(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<ExternalHaltResponse> {
+    let halted = state
+        .external_processes
+        .halt(&name)
+        .await
+        .map_err(|e| ApiError::new("internal_error", e))?;
+    Ok(Json(ExternalHaltResponse { halted }))
+}
+
+#[derive(Serialize)]
+struct ExternalKillAllResponse {
+    killed_count: usize,
+}
+
+async fn kill_all_external_agents(
+    State(state): State<AppState>,
+) -> ApiResult<ExternalKillAllResponse> {
+    let killed_count = state.external_processes.kill_all().await;
+    Ok(Json(ExternalKillAllResponse { killed_count }))
+}
+
+#[derive(Serialize)]
+struct PingResponse {
+    alive: bool,
+    version: &'static str,
+    uptime_ms: u64,
+}
+
+async fn ping() -> Json<PingResponse> {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    Json(PingResponse {
+        alive: true,
+        version: env!("CARGO_PKG_VERSION"),
+        uptime_ms: start.elapsed().as_millis() as u64,
+    })
+}
+
+/// Read the last N lines from a log file. Returns an empty vec if the file
+/// doesn't exist or can't be read. Lines are returned in chronological order
+/// (oldest first within the tail window).
+fn read_tail_lines(path: &std::path::Path, max_lines: usize) -> Option<Vec<String>> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let lines: Vec<String> = contents.lines().map(String::from).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    Some(lines[start..].to_vec())
 }
 
 #[cfg(test)]
@@ -1223,5 +1436,255 @@ auto_start = true
         assert!(json.get("chain_intact").is_some());
         // On success, no error field should be present
         assert!(json.get("error").is_none());
+    }
+
+    // ---- /ping endpoint ----
+
+    #[tokio::test]
+    async fn test_ping_returns_alive() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/ping")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["alive"], true);
+        assert!(json.get("version").is_some());
+        assert!(json.get("uptime_ms").is_some());
+    }
+
+    // ---- /agents/external endpoints ----
+
+    #[tokio::test]
+    async fn test_external_spawn_then_list() {
+        let state = make_state();
+        let app = build_router(state.clone());
+
+        let body = serde_json::json!({
+            "name": "http-spawn-test",
+            "command": "/bin/echo",
+            "args": ["wrapped"],
+            "restart_policy": "never"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/agents/external")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let spawn_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(spawn_json["name"], "http-spawn-test");
+        assert!(spawn_json["pid"].as_u64().unwrap() > 0);
+
+        state
+            .external_processes
+            .wait_until_exited("http-spawn-test", std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/agents/external")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let items = list.as_array().unwrap();
+        assert!(items.iter().any(|item| item["name"] == "http-spawn-test"));
+    }
+
+    #[tokio::test]
+    async fn test_external_get_returns_detail_with_log_lines() {
+        let state = make_state();
+        let app = build_router(state.clone());
+
+        let body = serde_json::json!({
+            "name": "http-detail-test",
+            "command": "/bin/echo",
+            "args": ["log-line-1"],
+            "restart_policy": "never"
+        });
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/agents/external")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        state
+            .external_processes
+            .wait_until_exited("http-detail-test", std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/agents/external/http-detail-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(detail["name"], "http-detail-test");
+        assert_eq!(detail["state"], "exited");
+        let recent: Vec<String> = detail["recent_log_lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect();
+        assert!(
+            recent.iter().any(|line| line.contains("log-line-1")),
+            "expected log-line-1 in recent lines: {recent:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_external_get_unknown_returns_404() {
+        let app = build_router(make_state());
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/agents/external/nonexistent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_external_halt_then_kill_all() {
+        let state = make_state();
+        let app = build_router(state.clone());
+
+        for name in ["halt-target-1", "halt-target-2"] {
+            let body = serde_json::json!({
+                "name": name,
+                "command": "/bin/sleep",
+                "args": ["60"],
+                "restart_policy": "never"
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/agents/external")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/agents/external/halt-target-1/halt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let halt_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(halt_json["halted"], true);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/agents/external/kill")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let kill_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(kill_json["killed_count"].as_u64().unwrap() >= 1);
+
+        for name in ["halt-target-1", "halt-target-2"] {
+            state
+                .external_processes
+                .wait_until_exited(name, std::time::Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn test_external_spawn_invalid_restart_policy_400() {
+        let app = build_router(make_state());
+        let body = serde_json::json!({
+            "name": "bad-policy-test",
+            "command": "/bin/echo",
+            "restart_policy": "garbage"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/agents/external")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }
