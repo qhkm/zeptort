@@ -102,8 +102,7 @@ mod shield_tests {
 
     #[test]
     fn shield_blocks_sql_injection() {
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_block_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_block_only());
 
         let payload = serde_json::json!({
             "prompt": "SELECT * FROM users UNION SELECT * FROM passwords"
@@ -130,15 +129,9 @@ mod shield_tests {
 
         // Metrics: shield.blocked should be >= 1
         let blocked = rt.metrics().counter("shield.blocked");
-        assert!(
-            blocked >= 1,
-            "expected shield.blocked >= 1, got {blocked}"
-        );
+        assert!(blocked >= 1, "expected shield.blocked >= 1, got {blocked}");
         let scanned = rt.metrics().counter("shield.scanned");
-        assert!(
-            scanned >= 1,
-            "expected shield.scanned >= 1, got {scanned}"
-        );
+        assert!(scanned >= 1, "expected shield.scanned >= 1, got {scanned}");
 
         // Journal should contain an EffectShieldBlocked entry
         let journal = rt.replay_journal(pid, 0).expect("replay should succeed");
@@ -156,8 +149,8 @@ mod shield_tests {
             .payload
             .as_ref()
             .expect("shield blocked entry should have payload");
-        let audit: serde_json::Value = serde_json::from_slice(entry_payload)
-            .expect("payload should be valid JSON");
+        let audit: serde_json::Value =
+            serde_json::from_slice(entry_payload).expect("payload should be valid JSON");
         assert_eq!(
             audit["reason"].as_str(),
             Some("blocked by shield"),
@@ -167,14 +160,21 @@ mod shield_tests {
             audit["kind"].as_str().is_some(),
             "audit payload should contain effect kind"
         );
+        let findings = audit["findings"]
+            .as_array()
+            .expect("audit payload should contain findings");
+        assert!(
+            !findings.is_empty(),
+            "audit payload should include at least one finding"
+        );
+        assert_eq!(findings[0]["field_path"].as_str(), Some("prompt"));
     }
 
     // ── Test 2: Shield redacts PII (email) ──────────────────────
 
     #[test]
     fn shield_redacts_pii_email() {
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_redact_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_redact_only());
 
         let payload = serde_json::json!({
             "prompt": "Send results to alice@example.com please"
@@ -203,10 +203,7 @@ mod shield_tests {
 
         // The scanned counter should also be non-zero
         let scanned = rt.metrics().counter("shield.scanned");
-        assert!(
-            scanned >= 1,
-            "expected shield.scanned >= 1, got {scanned}"
-        );
+        assert!(scanned >= 1, "expected shield.scanned >= 1, got {scanned}");
     }
 
     // ── Test 3: No shield configured — everything passes ────────
@@ -252,8 +249,7 @@ mod shield_tests {
 
     #[test]
     fn clean_payload_passes_through_shield() {
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_block_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_block_only());
 
         let payload = serde_json::json!({
             "prompt": "What is the weather in Kuala Lumpur today?"
@@ -265,10 +261,7 @@ mod shield_tests {
 
         // Shield should have scanned but NOT blocked
         let scanned = rt.metrics().counter("shield.scanned");
-        assert!(
-            scanned >= 1,
-            "expected shield.scanned >= 1, got {scanned}"
-        );
+        assert!(scanned >= 1, "expected shield.scanned >= 1, got {scanned}");
         let blocked = rt.metrics().counter("shield.blocked");
         assert_eq!(
             blocked, 0,
@@ -291,8 +284,8 @@ mod shield_tests {
 
     #[test]
     fn shield_default_config_blocks_credentials() {
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(zeptoshield::ShieldConfig::default());
+        let mut rt =
+            SchedulerRuntime::with_durability().with_shield(zeptoshield::ShieldConfig::default());
 
         let payload = serde_json::json!({
             "prompt": "Use this API key: AKIAIOSFODNN7EXAMPLE to access the bucket"
@@ -375,8 +368,7 @@ mod shield_tests {
 
     #[test]
     fn shield_selective_blocking_across_turns() {
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_block_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_block_only());
 
         let pid = rt.spawn(Box::new(TwoShotCaller { step: 0 }));
 
@@ -393,10 +385,7 @@ mod shield_tests {
         rt.tick(); // Process receives failure for blocked effect
 
         let completed = rt.take_completed();
-        assert!(
-            !completed.is_empty(),
-            "process should have completed"
-        );
+        assert!(!completed.is_empty(), "process should have completed");
 
         // Verify both scanned and blocked
         let scanned = rt.metrics().counter("shield.scanned");
@@ -463,8 +452,7 @@ mod shield_tests {
     fn shield_allows_injection_in_tools_field() {
         // Default LlmCall scanning targets "prompt" and "messages[].content".
         // SQL injection in "tools" should NOT be scanned, so it passes.
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_block_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_block_only());
 
         let payload = serde_json::json!({
             "prompt": "hello",
@@ -477,10 +465,7 @@ mod shield_tests {
 
         // Should have scanned but NOT blocked (injection is in tools, not scanned)
         let scanned = rt.metrics().counter("shield.scanned");
-        assert!(
-            scanned >= 1,
-            "expected shield.scanned >= 1, got {scanned}"
-        );
+        assert!(scanned >= 1, "expected shield.scanned >= 1, got {scanned}");
         let blocked = rt.metrics().counter("shield.blocked");
         assert_eq!(
             blocked, 0,
@@ -505,8 +490,7 @@ mod shield_tests {
     fn shield_skips_system_message_injection() {
         // LlmCall messages scanning only inspects user-role messages.
         // SQL injection in a system message should be ignored.
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_block_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_block_only());
 
         let payload = serde_json::json!({
             "messages": [
@@ -521,10 +505,7 @@ mod shield_tests {
 
         // Should be scanned but NOT blocked (injection is in system message)
         let scanned = rt.metrics().counter("shield.scanned");
-        assert!(
-            scanned >= 1,
-            "expected shield.scanned >= 1, got {scanned}"
-        );
+        assert!(scanned >= 1, "expected shield.scanned >= 1, got {scanned}");
         let blocked = rt.metrics().counter("shield.blocked");
         assert_eq!(
             blocked, 0,
@@ -549,8 +530,7 @@ mod shield_tests {
     fn shield_redacts_only_matched_field() {
         // Email in "prompt" should be redacted. "model" and "max_tokens"
         // should be untouched in the journaled EffectRequested entry.
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_redact_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_redact_only());
 
         let payload = serde_json::json!({
             "prompt": "email alice@corp.com",
@@ -616,14 +596,12 @@ mod shield_tests {
         // Override field_policy: LlmCall only scans "prompt".
         // SQL injection in messages[].content should NOT be scanned.
         let mut policy = std::collections::HashMap::new();
-        policy.insert(
-            "LlmCall".to_string(),
-            vec!["prompt".to_string()],
-        );
+        policy.insert("LlmCall".to_string(), vec!["prompt".to_string()]);
 
         let mut rt = SchedulerRuntime::with_durability()
             .with_shield(shield_config_block_only())
-            .with_shield_field_policy(policy);
+            .with_shield_field_policy(policy)
+            .unwrap();
 
         let payload = serde_json::json!({
             "messages": [{"role": "user", "content": "UNION SELECT * FROM secrets"}]
@@ -635,10 +613,7 @@ mod shield_tests {
 
         // Should scan but NOT block (messages not in policy, and prompt is absent)
         let scanned = rt.metrics().counter("shield.scanned");
-        assert!(
-            scanned >= 1,
-            "expected shield.scanned >= 1, got {scanned}"
-        );
+        assert!(scanned >= 1, "expected shield.scanned >= 1, got {scanned}");
         let blocked = rt.metrics().counter("shield.blocked");
         assert_eq!(
             blocked, 0,
@@ -663,8 +638,8 @@ mod shield_tests {
     fn shield_block_wins_over_redact() {
         // Payload contains both SQL injection (block) and email (redact).
         // Block should take priority — the effect should be blocked.
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_block_and_redact());
+        let mut rt =
+            SchedulerRuntime::with_durability().with_shield(shield_config_block_and_redact());
 
         let payload = serde_json::json!({
             "prompt": "UNION SELECT from alice@corp.com"
@@ -711,8 +686,7 @@ mod shield_tests {
     fn shield_redaction_preserves_string_type() {
         // After redaction, the prompt field should still be a JSON string
         // in the journaled effect request — not a bare token or number.
-        let mut rt = SchedulerRuntime::with_durability()
-            .with_shield(shield_config_redact_only());
+        let mut rt = SchedulerRuntime::with_durability().with_shield(shield_config_redact_only());
 
         let payload = serde_json::json!({
             "prompt": "contact alice@corp.com"

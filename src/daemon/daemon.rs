@@ -56,6 +56,23 @@ impl Daemon {
             Some(approval_store.clone()),
         )?;
 
+        #[cfg(feature = "shield")]
+        if let Some(shield) = &config.shield {
+            if shield.enabled {
+                rt = rt.with_shield(shield.to_shield_config()?);
+                if let Some(field_policy) = &shield.field_policy {
+                    rt = rt.with_shield_field_policy(field_policy.clone())?;
+                }
+            }
+        }
+
+        #[cfg(not(feature = "shield"))]
+        if config.shield.as_ref().is_some_and(|shield| shield.enabled) {
+            return Err(
+                "shield config requires zeptort to be built with the 'shield' feature".into(),
+            );
+        }
+
         if let Some((token_limit, cost_limit_microdollars)) = aggregate_budget(&config.agents) {
             rt = rt.with_budget_gate(token_limit, cost_limit_microdollars);
         }
@@ -285,7 +302,17 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "shield")]
+    use crate::core::{
+        behavior::StepBehavior,
+        effect::{EffectKind, EffectRequest, EffectStatus},
+        message::{Envelope, EnvelopePayload},
+        step_result::StepResult,
+        turn_context::TurnContext,
+    };
     use crate::daemon::config::DaemonConfig;
+    #[cfg(feature = "shield")]
+    use crate::error::Reason;
 
     fn minimal_config() -> DaemonConfig {
         DaemonConfig::from_toml(
@@ -302,6 +329,51 @@ auto_start = true
 "#,
         )
         .unwrap()
+    }
+
+    #[cfg(feature = "shield")]
+    struct ShieldProbe {
+        payload: serde_json::Value,
+        waiting: bool,
+    }
+
+    #[cfg(feature = "shield")]
+    impl ShieldProbe {
+        fn new(payload: serde_json::Value) -> Self {
+            Self {
+                payload,
+                waiting: false,
+            }
+        }
+    }
+
+    #[cfg(feature = "shield")]
+    impl StepBehavior for ShieldProbe {
+        fn init(&mut self, _cp: Option<Vec<u8>>) -> StepResult {
+            StepResult::Continue
+        }
+
+        fn handle(&mut self, msg: Envelope, _ctx: &mut TurnContext) -> StepResult {
+            match (&self.waiting, &msg.payload) {
+                (false, EnvelopePayload::User(_)) => {
+                    self.waiting = true;
+                    StepResult::Suspend(EffectRequest::new(
+                        EffectKind::LlmCall,
+                        self.payload.clone(),
+                    ))
+                }
+                (true, EnvelopePayload::Effect(result)) => {
+                    if result.status == EffectStatus::Failed {
+                        StepResult::Done(Reason::Custom("shield blocked".into()))
+                    } else {
+                        StepResult::Done(Reason::Normal)
+                    }
+                }
+                _ => StepResult::Continue,
+            }
+        }
+
+        fn terminate(&mut self, _reason: &Reason) {}
     }
 
     #[test]
@@ -427,5 +499,100 @@ restart_window_ms = 60000
         let state = managed_state.supervision_map.get("watched").unwrap();
         assert_eq!(state.config.max_restarts, 3);
         assert_eq!(state.config.backoff, "exponential");
+    }
+
+    #[cfg(feature = "shield")]
+    #[test]
+    fn test_daemon_wires_shield_config_into_runtime() {
+        let cfg = DaemonConfig::from_toml(
+            r#"
+[daemon]
+bind = "127.0.0.1:0"
+db_path = ":memory:"
+
+[shield]
+enabled = true
+use_defaults = false
+
+[[shield.rules]]
+name = "sql_union_select"
+category = "injection"
+pattern = "(?i)UNION\\s+SELECT"
+action = "block"
+severity = "critical"
+"#,
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(cfg).unwrap();
+        let mut rt = daemon.runtime.blocking_lock();
+        let pid = rt.spawn(Box::new(ShieldProbe::new(serde_json::json!({
+            "prompt": "UNION SELECT * FROM secrets"
+        }))));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick();
+        rt.tick();
+
+        let completed = rt.take_completed();
+        assert!(
+            matches!(&completed[0].1, Reason::Custom(msg) if msg.contains("shield blocked")),
+            "expected shield-blocked completion, got {:?}",
+            completed
+        );
+        assert!(
+            rt.metrics().counter("shield.blocked") >= 1,
+            "shield config from daemon should block the effect"
+        );
+    }
+
+    #[cfg(feature = "shield")]
+    #[test]
+    fn test_daemon_wires_field_policy_into_runtime() {
+        let cfg = DaemonConfig::from_toml(
+            r#"
+[daemon]
+bind = "127.0.0.1:0"
+db_path = ":memory:"
+
+[shield]
+enabled = true
+use_defaults = false
+
+[[shield.rules]]
+name = "sql_union_select"
+category = "injection"
+pattern = "(?i)UNION\\s+SELECT"
+action = "block"
+severity = "critical"
+
+[shield.field_policy]
+LlmCall = ["prompt"]
+"#,
+        )
+        .unwrap();
+
+        let daemon = Daemon::new(cfg).unwrap();
+        let mut rt = daemon.runtime.blocking_lock();
+        let pid = rt.spawn(Box::new(ShieldProbe::new(serde_json::json!({
+            "messages": [{"role": "user", "content": "UNION SELECT * FROM secrets"}]
+        }))));
+
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick();
+
+        assert_eq!(
+            rt.metrics().counter("shield.blocked"),
+            0,
+            "field_policy from daemon config should restrict scanning to prompt"
+        );
+        assert!(
+            rt.replay_journal(pid, 0)
+                .unwrap()
+                .iter()
+                .all(|entry| entry.entry_type
+                    != crate::durability::journal::JournalEntryType::EffectShieldBlocked),
+            "field_policy override should prevent a shield block entry"
+        );
     }
 }

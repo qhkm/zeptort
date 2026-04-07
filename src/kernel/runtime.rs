@@ -56,6 +56,13 @@ pub struct BudgetViolation {
     pub reason: String,
 }
 
+#[derive(Debug, Clone)]
+struct BlockedShieldEffect {
+    request: EffectRequest,
+    #[cfg(feature = "shield")]
+    findings: Vec<zeptoshield::Finding>,
+}
+
 /// The top-level runtime combining scheduler, reactor,
 /// durability, and budget.
 pub struct SchedulerRuntime {
@@ -101,6 +108,48 @@ fn persisted_artifact_count(result: &EffectResult) -> u64 {
                 .count() as u64
         })
         .unwrap_or(0)
+}
+
+#[cfg(feature = "shield")]
+fn shield_action_name(action: &zeptoshield::Action) -> &'static str {
+    match action {
+        zeptoshield::Action::Block => "block",
+        zeptoshield::Action::Redact => "redact",
+        zeptoshield::Action::Warn => "warn",
+    }
+}
+
+#[cfg(feature = "shield")]
+fn shield_category_value(category: &zeptoshield::Category) -> serde_json::Value {
+    match category {
+        zeptoshield::Category::Injection => serde_json::Value::String("injection".into()),
+        zeptoshield::Category::Pii => serde_json::Value::String("pii".into()),
+        zeptoshield::Category::Credential => serde_json::Value::String("credential".into()),
+        zeptoshield::Category::Custom(name) => serde_json::Value::String(name.clone()),
+    }
+}
+
+#[cfg(feature = "shield")]
+fn shield_severity_name(severity: &zeptoshield::Severity) -> &'static str {
+    match severity {
+        zeptoshield::Severity::Critical => "critical",
+        zeptoshield::Severity::High => "high",
+        zeptoshield::Severity::Medium => "medium",
+        zeptoshield::Severity::Low => "low",
+    }
+}
+
+#[cfg(feature = "shield")]
+fn shield_finding_to_json(finding: &zeptoshield::Finding) -> serde_json::Value {
+    serde_json::json!({
+        "rule_name": finding.rule_name,
+        "category": shield_category_value(&finding.category),
+        "severity": shield_severity_name(&finding.severity),
+        "action": shield_action_name(&finding.action),
+        "matched_text": finding.matched_text,
+        "byte_offset": finding.byte_offset,
+        "field_path": finding.field_path,
+    })
 }
 
 impl SchedulerRuntime {
@@ -282,9 +331,14 @@ impl SchedulerRuntime {
     /// values are lists of field paths to scan (e.g. `["prompt", "messages[].content"]`).
     /// When set, only the listed fields are scanned for that effect kind.
     #[cfg(feature = "shield")]
-    pub fn with_shield_field_policy(mut self, policy: std::collections::HashMap<String, Vec<String>>) -> Self {
+    #[must_use = "the builder is consumed and must be reassigned; invalid policies return Err"]
+    pub fn with_shield_field_policy(
+        mut self,
+        policy: std::collections::HashMap<String, Vec<String>>,
+    ) -> Result<Self, String> {
+        crate::shield_policy::validate_field_policy(&policy)?;
         self.shield_field_policy = Some(policy);
-        self
+        Ok(self)
     }
 
     /// Set max reductions per process per tick.
@@ -335,11 +389,11 @@ impl SchedulerRuntime {
     fn shield_scan_effects(
         &self,
         effects: &mut Vec<(Pid, EffectRequest)>,
-    ) -> HashMap<Pid, Vec<EffectRequest>> {
+    ) -> HashMap<Pid, Vec<BlockedShieldEffect>> {
         let Some(ref shield) = self.shield else {
             return HashMap::new();
         };
-        let mut blocked: HashMap<Pid, Vec<EffectRequest>> = HashMap::new();
+        let mut blocked: HashMap<Pid, Vec<BlockedShieldEffect>> = HashMap::new();
         let mut i = 0;
 
         while i < effects.len() {
@@ -354,13 +408,12 @@ impl SchedulerRuntime {
                 field_policy.map(|v| v.as_ref()),
             );
 
-            let mut _all_findings = vec![];
+            let mut all_findings = vec![];
             let mut has_block = false;
             let mut redact_fields: Vec<(&ExtractedField, Vec<u8>)> = vec![];
 
             for field in &extracted {
-                let result =
-                    zeptoshield::scan_field(&field.bytes, shield, &field.field_path);
+                let result = zeptoshield::scan_field(&field.bytes, shield, &field.field_path);
                 match &result.decision {
                     zeptoshield::Decision::Deny(_) => has_block = true,
                     zeptoshield::Decision::Redacted(sanitized) => {
@@ -368,7 +421,7 @@ impl SchedulerRuntime {
                     }
                     zeptoshield::Decision::Allow => {}
                 }
-                _all_findings.extend(result.findings);
+                all_findings.extend(result.findings);
             }
 
             self.metrics.inc("shield.scanned");
@@ -376,16 +429,17 @@ impl SchedulerRuntime {
             if has_block {
                 self.metrics.inc("shield.blocked");
                 let (pid, req) = effects.remove(i);
-                blocked.entry(pid).or_default().push(req);
+                blocked.entry(pid).or_default().push(BlockedShieldEffect {
+                    request: req,
+                    findings: all_findings,
+                });
             } else if !redact_fields.is_empty() {
                 let mut input = effects[i].1.input.clone();
                 let mut redact_failed = false;
                 for (field, sanitized) in &redact_fields {
                     if matches!(field.value_kind, ExtractedValueKind::RootJson) {
                         // __root__ fallback: replace entire input
-                        if let Ok(val) =
-                            serde_json::from_slice::<serde_json::Value>(sanitized)
-                        {
+                        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(sanitized) {
                             input = val;
                         } else {
                             redact_failed = true;
@@ -404,9 +458,7 @@ impl SchedulerRuntime {
                                 }
                             }
                             ExtractedValueKind::JsonValue => {
-                                match serde_json::from_slice::<serde_json::Value>(
-                                    sanitized,
-                                ) {
+                                match serde_json::from_slice::<serde_json::Value>(sanitized) {
                                     Ok(v) => v,
                                     Err(_) => {
                                         redact_failed = true;
@@ -416,8 +468,7 @@ impl SchedulerRuntime {
                             }
                             ExtractedValueKind::RootJson => unreachable!(),
                         };
-                        if !set_json_field(&mut input, &field.field_path, replacement)
-                        {
+                        if !set_json_field(&mut input, &field.field_path, replacement) {
                             redact_failed = true;
                             break;
                         }
@@ -426,7 +477,10 @@ impl SchedulerRuntime {
                 if redact_failed {
                     self.metrics.inc("shield.blocked");
                     let (pid, req) = effects.remove(i);
-                    blocked.entry(pid).or_default().push(req);
+                    blocked.entry(pid).or_default().push(BlockedShieldEffect {
+                        request: req,
+                        findings: all_findings,
+                    });
                 } else {
                     effects[i].1.input = input;
                     self.metrics.inc("shield.redacted");
@@ -444,7 +498,7 @@ impl SchedulerRuntime {
     fn shield_scan_effects(
         &self,
         _effects: &mut Vec<(Pid, EffectRequest)>,
-    ) -> HashMap<Pid, Vec<EffectRequest>> {
+    ) -> HashMap<Pid, Vec<BlockedShieldEffect>> {
         HashMap::new()
     }
 
@@ -677,12 +731,22 @@ impl SchedulerRuntime {
             // Build blocked-effect journal entries
             use crate::durability::journal::JournalEntryType;
             let mut blocked_entries_by_pid: HashMap<Pid, Vec<JournalEntry>> = HashMap::new();
-            for (pid, blocked_reqs) in &blocked_by_pid {
-                for req in blocked_reqs {
+            for (pid, blocked_effects) in &blocked_by_pid {
+                for blocked_effect in blocked_effects {
+                    let req = &blocked_effect.request;
+                    #[cfg(feature = "shield")]
+                    let findings = blocked_effect
+                        .findings
+                        .iter()
+                        .map(shield_finding_to_json)
+                        .collect::<Vec<_>>();
+                    #[cfg(not(feature = "shield"))]
+                    let findings = Vec::<serde_json::Value>::new();
                     let audit_payload = serde_json::json!({
                         "effect_id": req.effect_id.raw(),
                         "kind": format!("{:?}", req.kind),
                         "reason": "blocked by shield",
+                        "findings": findings,
                         "result": {
                             "effect_id": req.effect_id.raw(),
                             "status": "Failed",
@@ -690,20 +754,22 @@ impl SchedulerRuntime {
                             "error": "blocked by shield",
                         }
                     });
-                    blocked_entries_by_pid.entry(*pid).or_default().push(
-                        JournalEntry::new(
+                    blocked_entries_by_pid
+                        .entry(*pid)
+                        .or_default()
+                        .push(JournalEntry::new(
                             *pid,
                             JournalEntryType::EffectShieldBlocked,
                             Some(serde_json::to_vec(&audit_payload).unwrap()),
-                        ),
-                    );
-                    blocked_entries_by_pid.entry(*pid).or_default().push(
-                        JournalEntry::new(
+                        ));
+                    blocked_entries_by_pid
+                        .entry(*pid)
+                        .or_default()
+                        .push(JournalEntry::new(
                             *pid,
                             JournalEntryType::EffectResultRecorded,
                             Some(serde_json::to_vec(&req.effect_id.raw()).unwrap()),
-                        ),
-                    );
+                        ));
                 }
             }
 
@@ -722,9 +788,7 @@ impl SchedulerRuntime {
                 }
 
                 // Merge blocked entries for this pid
-                journal_entries.extend(
-                    blocked_entries_by_pid.remove(&pid).unwrap_or_default(),
-                );
+                journal_entries.extend(blocked_entries_by_pid.remove(&pid).unwrap_or_default());
 
                 let turn = TurnCommit {
                     pid,
@@ -758,8 +822,9 @@ impl SchedulerRuntime {
 
         // 7b. Deliver failure results for shield-blocked effects
         for (_pid, blocked_reqs) in blocked_by_pid {
-            for req in blocked_reqs {
-                let result = EffectResult::failure(req.effect_id, "blocked by shield");
+            for blocked_effect in blocked_reqs {
+                let result =
+                    EffectResult::failure(blocked_effect.request.effect_id, "blocked by shield");
                 self.engine.deliver_effect_result(result);
             }
         }
@@ -1099,9 +1164,7 @@ impl SchedulerRuntime {
             .map_err(|e| format!("snapshot list failed: {e}"))
     }
 
-    pub fn verify_journal(
-        &self,
-    ) -> Result<crate::durability::journal::VerifyReport, String> {
+    pub fn verify_journal(&self) -> Result<crate::durability::journal::VerifyReport, String> {
         self.turn_executor
             .as_ref()
             .ok_or_else(|| "durability is not enabled".to_string())?
@@ -1217,6 +1280,21 @@ fn tokenize_path(path: &str) -> Vec<PathSegment> {
                     segments.push(PathSegment::ArrayWildcard);
                 } else if let Ok(idx) = bracket_buf.parse::<usize>() {
                     segments.push(PathSegment::ArrayIndex(idx));
+                } else {
+                    // Malformed bracket contents (not empty, not a valid usize) — e.g.
+                    // `messages[abc].content`. Field-policy paths are caught at config
+                    // load by `shield_policy::validate_field_policy`; this branch only
+                    // fires if a hardcoded runtime path has a typo, which is a bug.
+                    warn!(
+                        path = %path,
+                        bracket = %bracket_buf,
+                        "tokenize_path: dropping malformed bracket segment"
+                    );
+                    debug_assert!(
+                        false,
+                        "tokenize_path: malformed bracket '[{}]' in path '{}'",
+                        bracket_buf, path
+                    );
                 }
                 if chars.peek() == Some(&'.') {
                     chars.next();
@@ -1249,6 +1327,21 @@ fn escape_key(key: &str) -> String {
 }
 
 #[cfg(feature = "shield")]
+fn is_llm_user_message_content_path(kind: &EffectKind, segments: &[PathSegment]) -> bool {
+    matches!(
+        (kind, segments),
+        (
+            EffectKind::LlmCall,
+            [
+                PathSegment::Key(messages),
+                PathSegment::ArrayWildcard,
+                PathSegment::Key(content),
+            ],
+        ) if messages == "messages" && content == "content"
+    )
+}
+
+#[cfg(feature = "shield")]
 fn extract_path(
     kind: &EffectKind,
     input: &serde_json::Value,
@@ -1256,18 +1349,24 @@ fn extract_path(
 ) -> Vec<(String, serde_json::Value)> {
     let segments = tokenize_path(path);
     let mut results = vec![];
-    extract_recursive(kind, input, &segments, 0, String::new(), path, &mut results);
+    extract_recursive(
+        input,
+        &segments,
+        0,
+        String::new(),
+        is_llm_user_message_content_path(kind, &segments),
+        &mut results,
+    );
     results
 }
 
 #[cfg(feature = "shield")]
 fn extract_recursive(
-    kind: &EffectKind,
     current: &serde_json::Value,
     segments: &[PathSegment],
     seg_idx: usize,
     path_prefix: String,
-    original_path: &str,
+    user_messages_only: bool,
     results: &mut Vec<(String, serde_json::Value)>,
 ) {
     if seg_idx >= segments.len() {
@@ -1283,12 +1382,11 @@ fn extract_recursive(
                     format!("{}.{}", path_prefix, escape_key(key))
                 };
                 extract_recursive(
-                    kind,
                     child,
                     segments,
                     seg_idx + 1,
                     new_prefix,
-                    original_path,
+                    user_messages_only,
                     results,
                 );
             }
@@ -1296,8 +1394,7 @@ fn extract_recursive(
         PathSegment::ArrayWildcard => {
             if let Some(arr) = current.as_array() {
                 for (i, item) in arr.iter().enumerate() {
-                    // LlmCall: only scan user-role messages
-                    if matches!(kind, EffectKind::LlmCall) && original_path.contains("messages") {
+                    if user_messages_only {
                         let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
                         if role != "user" {
                             continue;
@@ -1305,12 +1402,11 @@ fn extract_recursive(
                     }
                     let new_prefix = format!("{}[{i}]", path_prefix);
                     extract_recursive(
-                        kind,
                         item,
                         segments,
                         seg_idx + 1,
                         new_prefix,
-                        original_path,
+                        user_messages_only,
                         results,
                     );
                 }
@@ -1321,12 +1417,11 @@ fn extract_recursive(
                 if let Some(item) = arr.get(*idx) {
                     let new_prefix = format!("{}[{idx}]", path_prefix);
                     extract_recursive(
-                        kind,
                         item,
                         segments,
                         seg_idx + 1,
                         new_prefix,
-                        original_path,
+                        user_messages_only,
                         results,
                     );
                 }
@@ -1341,12 +1436,11 @@ fn extract_recursive(
                         format!("{}.{}", path_prefix, escape_key(key))
                     };
                     extract_recursive(
-                        kind,
                         val,
                         segments,
                         seg_idx + 1,
                         new_prefix,
-                        original_path,
+                        user_messages_only,
                         results,
                     );
                 }
@@ -2850,8 +2944,7 @@ mod shield_path_tests {
 
     #[test]
     fn test_set_array_index_path() {
-        let mut root =
-            serde_json::json!({"messages": [{"content": "old"}, {"content": "keep"}]});
+        let mut root = serde_json::json!({"messages": [{"content": "old"}, {"content": "keep"}]});
         assert!(set_json_field(
             &mut root,
             "messages[0].content",
@@ -2888,12 +2981,16 @@ mod shield_extract_fields_tests {
 
     #[test]
     fn test_extract_llmcall_prompt_only() {
-        let input = serde_json::json!({"model": "gpt-4", "prompt": "hello world", "max_tokens": 100});
+        let input =
+            serde_json::json!({"model": "gpt-4", "prompt": "hello world", "max_tokens": 100});
         let fields = extract_scannable_fields(&EffectKind::LlmCall, &input, None);
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0].field_path, "prompt");
         assert_eq!(fields[0].bytes, b"hello world");
-        assert!(matches!(fields[0].value_kind, ExtractedValueKind::JsonString));
+        assert!(matches!(
+            fields[0].value_kind,
+            ExtractedValueKind::JsonString
+        ));
     }
 
     #[test]
@@ -2964,7 +3061,10 @@ mod shield_extract_fields_tests {
     fn test_extract_string_field_has_json_string_kind() {
         let input = serde_json::json!({"prompt": "hello"});
         let fields = extract_scannable_fields(&EffectKind::LlmCall, &input, None);
-        assert!(matches!(fields[0].value_kind, ExtractedValueKind::JsonString));
+        assert!(matches!(
+            fields[0].value_kind,
+            ExtractedValueKind::JsonString
+        ));
     }
 
     #[test]
@@ -2972,6 +3072,36 @@ mod shield_extract_fields_tests {
         let input = serde_json::json!({"params": [1, 2, 3]});
         let fields = extract_scannable_fields(&EffectKind::DbQuery, &input, None);
         let params_field = fields.iter().find(|f| f.field_path == "params").unwrap();
-        assert!(matches!(params_field.value_kind, ExtractedValueKind::JsonValue));
+        assert!(matches!(
+            params_field.value_kind,
+            ExtractedValueKind::JsonValue
+        ));
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "shield")]
+mod shield_builder_tests {
+    use super::*;
+
+    #[test]
+    fn test_with_shield_field_policy_rejects_malformed_path() {
+        let mut policy = std::collections::HashMap::new();
+        policy.insert(
+            "LlmCall".to_string(),
+            vec!["messages[abc].content".to_string()],
+        );
+
+        let result = SchedulerRuntime::new().with_shield_field_policy(policy);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_with_shield_field_policy_rejects_schema_invalid_root() {
+        let mut policy = std::collections::HashMap::new();
+        policy.insert("Http".to_string(), vec!["prompt".to_string()]);
+
+        let result = SchedulerRuntime::new().with_shield_field_policy(policy);
+        assert!(result.is_err());
     }
 }

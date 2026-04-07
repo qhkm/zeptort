@@ -3,6 +3,8 @@ use std::str::FromStr;
 
 use serde::Deserialize;
 
+use crate::shield_policy::validate_field_policy;
+
 /// Top-level config file structure.
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct DaemonConfig {
@@ -31,6 +33,62 @@ pub struct ShieldRuleConfig {
     pub pattern: String,
     pub action: String,
     pub severity: String,
+}
+
+#[cfg(feature = "shield")]
+impl ShieldSection {
+    pub fn to_shield_config(&self) -> Result<zeptoshield::ShieldConfig, String> {
+        let rules = self
+            .rules
+            .iter()
+            .map(ShieldRuleConfig::to_scan_rule)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(zeptoshield::ShieldConfig {
+            rules,
+            use_defaults: self.use_defaults,
+        })
+    }
+}
+
+#[cfg(feature = "shield")]
+impl ShieldRuleConfig {
+    fn to_scan_rule(&self) -> Result<zeptoshield::ScanRule, String> {
+        Ok(zeptoshield::ScanRule {
+            name: self.name.clone(),
+            category: self.to_category(),
+            pattern: self.pattern.clone(),
+            action: self.to_action()?,
+            severity: self.to_severity()?,
+        })
+    }
+
+    fn to_category(&self) -> zeptoshield::Category {
+        match self.category.as_str() {
+            "injection" => zeptoshield::Category::Injection,
+            "pii" => zeptoshield::Category::Pii,
+            "credential" => zeptoshield::Category::Credential,
+            other => zeptoshield::Category::Custom(other.to_string()),
+        }
+    }
+
+    fn to_action(&self) -> Result<zeptoshield::Action, String> {
+        match self.action.as_str() {
+            "block" => Ok(zeptoshield::Action::Block),
+            "redact" => Ok(zeptoshield::Action::Redact),
+            "warn" => Ok(zeptoshield::Action::Warn),
+            other => Err(format!("invalid shield action '{}'", other)),
+        }
+    }
+
+    fn to_severity(&self) -> Result<zeptoshield::Severity, String> {
+        match self.severity.as_str() {
+            "critical" => Ok(zeptoshield::Severity::Critical),
+            "high" => Ok(zeptoshield::Severity::High),
+            "medium" => Ok(zeptoshield::Severity::Medium),
+            "low" => Ok(zeptoshield::Severity::Low),
+            other => Err(format!("invalid shield severity '{}'", other)),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -207,7 +265,7 @@ impl DaemonConfig {
         // Validate shield.field_policy if present
         if let Some(shield) = &self.shield {
             if let Some(ref fp) = shield.field_policy {
-                Self::validate_field_policy(fp)?;
+                validate_field_policy(fp)?;
             }
         }
 
@@ -227,79 +285,6 @@ impl DaemonConfig {
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         Self::from_toml(&content)
-    }
-
-    /// Valid effect-kind names for field_policy keys.
-    const VALID_EFFECT_KINDS: &'static [&'static str] = &[
-        "LlmCall",
-        "Http",
-        "DbQuery",
-        "DbWrite",
-        "CliExec",
-        "SandboxExec",
-        "BrowserAutomation",
-        "PublishEvent",
-        "HumanApproval",
-        "HumanInput",
-        "SleepUntil",
-        "Spawn",
-        "ObjectFetch",
-        "ObjectPut",
-        "ObjectDelete",
-        "VectorSearch",
-        "Custom",
-    ];
-
-    /// Validate a field_policy map.
-    fn validate_field_policy(fp: &HashMap<String, Vec<String>>) -> Result<(), String> {
-        for (kind, paths) in fp {
-            // Check that the key is a known EffectKind
-            if !Self::VALID_EFFECT_KINDS.contains(&kind.as_str()) {
-                return Err(format!(
-                    "field_policy: unknown effect kind '{}'. Valid kinds: {}",
-                    kind,
-                    Self::VALID_EFFECT_KINDS.join(", ")
-                ));
-            }
-
-            // Check for duplicate paths
-            let mut seen = std::collections::HashSet::new();
-            for path in paths {
-                if !seen.insert(path.as_str()) {
-                    return Err(format!(
-                        "field_policy: duplicate path '{}' for effect kind '{}'",
-                        path, kind
-                    ));
-                }
-            }
-
-            // Check for ancestor/descendant overlap
-            // Split each path by '.' and check if any path is a prefix of another
-            let segments: Vec<Vec<&str>> = paths
-                .iter()
-                .map(|p| p.split('.').collect::<Vec<&str>>())
-                .collect();
-
-            for i in 0..segments.len() {
-                for j in 0..segments.len() {
-                    if i == j {
-                        continue;
-                    }
-                    let shorter = &segments[i];
-                    let longer = &segments[j];
-                    if shorter.len() < longer.len()
-                        && longer.starts_with(shorter.as_slice())
-                    {
-                        return Err(format!(
-                            "field_policy: overlapping paths '{}' and '{}' for effect kind '{}' \
-                             (ancestor/descendant overlap)",
-                            paths[i], paths[j], kind
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -627,8 +612,78 @@ enabled = true
 [shield.field_policy]
 LlmCall = ["prompt", "messages[].content"]
 Http = ["body", "url"]
-"#;
+        "#;
         let config = DaemonConfig::from_toml(toml_str);
         assert!(config.is_ok());
+    }
+
+    #[test]
+    fn test_validate_malformed_field_policy_path_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+LlmCall = ["messages[abc].content"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("invalid path"));
+    }
+
+    #[test]
+    fn test_validate_trailing_escape_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+Http = ["headers.Authorization\\"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("trailing escape"));
+    }
+
+    #[test]
+    fn test_validate_wildcard_overlap_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+Http = ["headers.*", "headers.Authorization"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("overlap"));
+    }
+
+    #[test]
+    fn test_validate_schema_invalid_root_rejected() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[shield]
+enabled = true
+
+[shield.field_policy]
+Http = ["prompt"]
+"#;
+        let result = DaemonConfig::from_toml(toml_str);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .contains("path 'prompt' is not valid for effect kind 'Http'"));
     }
 }

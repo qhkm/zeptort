@@ -11,7 +11,7 @@ pub mod mailbox;
 pub mod pid;
 pub mod process;
 pub mod registry;
-pub mod shield_policy;
+pub(crate) mod shield_policy;
 pub mod supervisor;
 
 #[cfg(feature = "cli")]
