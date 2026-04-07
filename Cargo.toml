@@ -15,8 +15,9 @@ name = "zeptort"
 path = "src/lib.rs"
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros", "signal", "process", "io-util", "fs"] }
 tokio-util = { version = "0.7", features = ["rt"] }
+libc = "0.2"
 async-trait = "0.1"
 dashmap = "6"
 tracing = "0.1"
