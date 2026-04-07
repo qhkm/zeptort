@@ -25,12 +25,17 @@ pub struct Finding {
     pub severity: Severity,
     pub action: Action,
     pub matched_text: String,
+    /// Byte offset within the scanned field payload.
+    /// When `field_path` is `None` (legacy full-payload scan), this is relative
+    /// to the full payload. When `field_path` is `Some(_)`, it is relative to
+    /// that extracted field's bytes.
     pub byte_offset: usize,
     pub field_path: Option<String>,  // NEW
 }
 ```
 
 All existing code that constructs `Finding` sets `field_path: None`.
+Consumers must interpret `byte_offset` relative to `field_path` when present.
 
 **2. Add `scan_field()` to `src/lib.rs`:**
 
@@ -52,39 +57,42 @@ The core `scan()` function is unchanged.
 **1. Field extraction function:**
 
 ```rust
+enum ExtractedValueKind {
+    /// A JSON string field was extracted as raw UTF-8 bytes.
+    JsonString,
+    /// A non-string JSON subtree was extracted as serialized JSON.
+    JsonValue,
+    /// The full payload was extracted; replacement must target the root.
+    RootJson,
+}
+
+struct ExtractedField {
+    field_path: String,
+    bytes: Vec<u8>,
+    value_kind: ExtractedValueKind,
+}
+
 fn extract_scannable_fields(
     kind: &EffectKind,
     input: &serde_json::Value,
     field_policy: Option<&Vec<String>>,
-) -> Vec<(String, Vec<u8>)> {
-    // If TOML override exists, use it
+) -> Vec<ExtractedField> {
     if let Some(policy_fields) = field_policy {
+        // Explicit override is authoritative. We validate policy syntax and
+        // overlap rules at config load, so runtime extraction does not fall
+        // back to full-payload scanning if an override matches nothing.
         return extract_by_policy(kind, input, policy_fields);
     }
 
-    // Hardcoded defaults per EffectKind
     match kind {
         EffectKind::LlmCall => {
             let mut fields = vec![];
             if let Some(p) = input.get("prompt") {
-                fields.push(("prompt".into(), json_value_to_scannable_bytes(p)));
+                fields.push(extracted_field("prompt", p));
             }
-            if let Some(msgs) = input.get("messages").and_then(|v| v.as_array()) {
-                for (i, msg) in msgs.iter().enumerate() {
-                    // Only scan user-role messages. System prompts and prior
-                    // assistant outputs are trusted content — scanning them
-                    // causes false positives on code examples, SQL tutorials, etc.
-                    let role = msg.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                    if role == "user" {
-                        if let Some(c) = msg.get("content") {
-                            fields.push((format!("messages[{i}].content"), json_value_to_scannable_bytes(c)));
-                        }
-                    }
-                }
-            }
-            // Fallback: if no recognized fields found, scan full input
+            fields.extend(extract_path(kind, input, "messages[].content"));
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
@@ -92,16 +100,12 @@ fn extract_scannable_fields(
             let mut fields = vec![];
             for key in ["body", "url"] {
                 if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
+                    fields.push(extracted_field(key, v));
                 }
             }
-            if let Some(headers) = input.get("headers").and_then(|v| v.as_object()) {
-                for (k, v) in headers {
-                    fields.push((format!("headers.{k}"), json_value_to_scannable_bytes(v)));
-                }
-            }
+            fields.extend(extract_path(kind, input, "headers.*"));
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
@@ -109,11 +113,11 @@ fn extract_scannable_fields(
             let mut fields = vec![];
             for key in ["query", "params"] {
                 if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
+                    fields.push(extracted_field(key, v));
                 }
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
@@ -121,11 +125,11 @@ fn extract_scannable_fields(
             let mut fields = vec![];
             for key in ["command", "args"] {
                 if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
+                    fields.push(extracted_field(key, v));
                 }
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
@@ -133,34 +137,31 @@ fn extract_scannable_fields(
             let mut fields = vec![];
             for key in ["description", "input"] {
                 if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
+                    fields.push(extracted_field(key, v));
                 }
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
         EffectKind::ObjectPut => {
-            // Actual reactor schema: data_base64 (base64-encoded bytes),
-            // media_type (string), optional ttl_ms (integer).
-            // data_base64 is the user-controlled content.
             let mut fields = vec![];
             if let Some(v) = input.get("data_base64") {
-                fields.push(("data_base64".into(), json_value_to_scannable_bytes(v)));
+                fields.push(extracted_field("data_base64", v));
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
         EffectKind::VectorSearch => {
             let mut fields = vec![];
             if let Some(v) = input.get("query") {
-                fields.push(("query".into(), json_value_to_scannable_bytes(v)));
+                fields.push(extracted_field("query", v));
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
@@ -168,11 +169,11 @@ fn extract_scannable_fields(
             let mut fields = vec![];
             for key in ["url", "selector", "input_text", "javascript"] {
                 if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
+                    fields.push(extracted_field(key, v));
                 }
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
@@ -180,67 +181,106 @@ fn extract_scannable_fields(
             let mut fields = vec![];
             for key in ["payload", "data", "body"] {
                 if let Some(v) = input.get(key) {
-                    fields.push((key.into(), json_value_to_scannable_bytes(v)));
+                    fields.push(extracted_field(key, v));
                 }
             }
             if fields.is_empty() {
-                fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+                fields.push(root_field(input));
             }
             fields
         }
-        // SleepUntil, ObjectFetch, ObjectDelete, Spawn: structural/internal,
-        // full payload scan is appropriate. Custom(String): must remain wildcard.
-        _ => vec![("__root__".into(), serde_json::to_vec(input).unwrap_or_default())],
+        _ => vec![root_field(input)],
     }
 }
 
-/// Extract string content from a JSON value for scanning.
-/// Strings are returned as-is. Other types are serialized.
-fn json_value_to_scannable_bytes(value: &serde_json::Value) -> Vec<u8> {
+fn extracted_field(path: impl Into<String>, value: &serde_json::Value) -> ExtractedField {
     match value {
-        serde_json::Value::String(s) => s.as_bytes().to_vec(),
-        other => serde_json::to_vec(other).unwrap_or_default(),
+        serde_json::Value::String(s) => ExtractedField {
+            field_path: path.into(),
+            bytes: s.as_bytes().to_vec(),
+            value_kind: ExtractedValueKind::JsonString,
+        },
+        other => ExtractedField {
+            field_path: path.into(),
+            bytes: serde_json::to_vec(other).unwrap_or_default(),
+            value_kind: ExtractedValueKind::JsonValue,
+        },
+    }
+}
+
+fn root_field(input: &serde_json::Value) -> ExtractedField {
+    ExtractedField {
+        field_path: "__root__".into(),
+        bytes: serde_json::to_vec(input).unwrap_or_default(),
+        value_kind: ExtractedValueKind::RootJson,
     }
 }
 
 /// Extract fields by TOML-configured policy paths.
-/// Supports simple keys ("prompt") and array wildcards ("messages[].content").
+/// Supports nested object paths ("headers.Authorization", "metadata.user.email"),
+/// array wildcards ("messages[].content"), and object wildcards at the final
+/// segment ("headers.*").
 ///
 /// Important: overrides preserve effect-specific safety semantics where needed.
 /// For LlmCall, "messages[].content" still means user-role messages only.
+///
+/// Escaping:
+/// - `\.` = literal dot in an object key
+/// - `\[` / `\]` = literal bracket in an object key
+/// - `\\` = literal backslash
+/// - `\*` = literal asterisk in an object key
 fn extract_by_policy(
     kind: &EffectKind,
     input: &serde_json::Value,
     paths: &[String],
-) -> Vec<(String, Vec<u8>)> {
+) -> Vec<ExtractedField> {
     let mut fields = vec![];
     for path in paths {
-        if path.contains("[]") {
-            // Array wildcard: "messages[].content" → iterate array, extract field
-            let parts: Vec<&str> = path.splitn(2, "[].").collect();
-            if parts.len() == 2 {
-                if let Some(arr) = input.get(parts[0]).and_then(|v| v.as_array()) {
-                    for (i, item) in arr.iter().enumerate() {
-                        if matches!(kind, EffectKind::LlmCall) && path == "messages[].content" {
-                            let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
-                            if role != "user" {
-                                continue;
-                            }
-                        }
-                        if let Some(v) = item.get(parts[1]) {
-                            fields.push((format!("{}[{i}].{}", parts[0], parts[1]), json_value_to_scannable_bytes(v)));
-                        }
-                    }
-                }
-            }
-        } else if let Some(v) = input.get(path.as_str()) {
-            fields.push((path.clone(), json_value_to_scannable_bytes(v)));
-        }
-    }
-    if fields.is_empty() {
-        fields.push(("__root__".into(), serde_json::to_vec(input).unwrap_or_default()));
+        fields.extend(extract_path(kind, input, path));
     }
     fields
+}
+
+/// Resolve a policy path into extracted fields.
+/// Grammar:
+/// - object segment: "headers"
+/// - nested path: "metadata.user.email"
+/// - array wildcard: "messages[]"
+/// - object wildcard (final segment only): "headers.*"
+/// - escaped literal separators: "headers.X-Trace\\.Id"
+///
+/// Canonical emitted paths:
+/// - `ExtractedField.field_path` MUST use this same escaping scheme.
+/// - Any object key containing `.`, `[`, `]`, `*`, or `\` is emitted escaped.
+/// - Example: wildcard extraction of header key `X-Trace.Id` emits
+///   `headers.X-Trace\.Id`, so redaction write-back is unambiguous.
+fn extract_path(kind: &EffectKind, input: &serde_json::Value, path: &str) -> Vec<ExtractedField> {
+    // Pseudocode:
+    // 1. Tokenize by unescaped dots, preserving [] suffix, a final * segment,
+    //    and escaped literals in key names.
+    // 2. Walk nested objects and arrays, emitting one ExtractedField per leaf.
+    // 3. Re-encode emitted field paths in canonical escaped form.
+    // 4. For LlmCall + messages[].content, skip non-user-role items.
+    // 5. Materialize each leaf via extracted_field().
+    unimplemented!()
+}
+
+/// Validate TOML-configured field policies at daemon startup.
+///
+/// Rules:
+/// - every map key must be a valid `EffectKind::policy_key()` value
+/// - every path must match the supported grammar
+/// - no duplicate paths for the same EffectKind
+/// - no ancestor/descendant overlaps for the same EffectKind
+///   (e.g., "headers" with "headers.Authorization",
+///    or "headers.*" with "headers.Authorization")
+/// - escaping must be syntactically valid
+/// - every path must be valid for that EffectKind's supported input schema
+/// - effect-specific safety semantics remain valid
+///   (for example, `LlmCall` `messages[].content` is allowed,
+///    but policies cannot disable the user-role filter)
+fn validate_field_policy(policy: &HashMap<String, Vec<String>>) -> Result<(), String> {
+    unimplemented!()
 }
 ```
 
@@ -263,14 +303,14 @@ let fields = extract_scannable_fields(&effects[i].1.kind, &effects[i].1.input, f
 
 let mut all_findings = vec![];
 let mut has_block = false;
-let mut redact_fields: Vec<(String, Vec<u8>)> = vec![];  // (field_path, sanitized_bytes)
+let mut redact_fields: Vec<(&ExtractedField, Vec<u8>)> = vec![];  // (field metadata, sanitized bytes)
 
-for (field_path, field_bytes) in &fields {
-    let result = zeptoshield::scan_field(field_bytes, shield, field_path);
+for field in &fields {
+    let result = zeptoshield::scan_field(&field.bytes, shield, &field.field_path);
     match &result.decision {
         Decision::Deny(_) => has_block = true,
         Decision::Redacted(sanitized) => {
-            redact_fields.push((field_path.clone(), sanitized.clone()));
+            redact_fields.push((field, sanitized.clone()));
         }
         Decision::Allow => {}
     }
@@ -288,8 +328,8 @@ if has_block {
     // Redact: replace only the matched fields in the original JSON
     let mut input = effects[i].1.input.clone();
     let mut redact_failed = false;
-    for (field_path, sanitized) in &redact_fields {
-        if field_path == "__root__" {
+    for (field, sanitized) in &redact_fields {
+        if field.field_path == "__root__" {
             // Fallback path: the entire payload was scanned as one blob.
             // Replace the entire input, not a nested field.
             if let Ok(sanitized_value) = serde_json::from_slice::<serde_json::Value>(sanitized) {
@@ -298,15 +338,33 @@ if has_block {
                 redact_failed = true;
                 break;
             }
-        } else if let Ok(sanitized_value) = serde_json::from_slice::<serde_json::Value>(sanitized) {
-            set_json_field(&mut input, field_path, sanitized_value);
-        } else if let Ok(s) = String::from_utf8(sanitized.clone()) {
-            set_json_field(&mut input, field_path, serde_json::Value::String(s));
         } else {
-            // Both parsing attempts failed (binary content) — block the effect
-            // to maintain parity with current behavior
-            redact_failed = true;
-            break;
+            // Preserve the original field type. Never infer type from sanitized bytes.
+            let replacement = match field.value_kind {
+                ExtractedValueKind::JsonString => {
+                    match String::from_utf8(sanitized.clone()) {
+                        Ok(s) => serde_json::Value::String(s),
+                        Err(_) => {
+                            redact_failed = true;
+                            break;
+                        }
+                    }
+                }
+                ExtractedValueKind::JsonValue => {
+                    match serde_json::from_slice::<serde_json::Value>(sanitized) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            redact_failed = true;
+                            break;
+                        }
+                    }
+                }
+                ExtractedValueKind::RootJson => unreachable!("handled above"),
+            };
+            if !set_json_field(&mut input, &field.field_path, replacement) {
+                redact_failed = true;
+                break;
+            }
         }
     }
     if redact_failed {
@@ -327,41 +385,19 @@ if has_block {
 
 ```rust
 /// Set a value at a field path in a JSON object.
-/// Supports: simple keys ("prompt"), dot-paths ("headers.Authorization"),
-/// and indexed array paths ("messages[0].content").
-/// Known limitation: deeply nested array paths (e.g., "a[0].b[1].c") are not supported.
-fn set_json_field(root: &mut serde_json::Value, path: &str, value: serde_json::Value) {
-    if let Some(bracket_pos) = path.find('[') {
-        // Array indexed path: "messages[0].content"
-        let array_key = &path[..bracket_pos];
-        let rest = &path[bracket_pos..];
-        if let Some(close) = rest.find(']') {
-            if let Ok(idx) = rest[1..close].parse::<usize>() {
-                let after = &rest[close+1..];
-                let field = after.trim_start_matches('.');
-                if !field.is_empty() {
-                    if let Some(arr) = root.get_mut(array_key).and_then(|v| v.as_array_mut()) {
-                        if let Some(item) = arr.get_mut(idx) {
-                            if let Some(obj) = item.as_object_mut() {
-                                obj.insert(field.to_string(), value);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else if path.contains('.') {
-        // Dot-path: "headers.Authorization" → root["headers"]["Authorization"]
-        let parts: Vec<&str> = path.splitn(2, '.').collect();
-        if parts.len() == 2 {
-            if let Some(inner) = root.get_mut(parts[0]).and_then(|v| v.as_object_mut()) {
-                inner.insert(parts[1].to_string(), value);
-            }
-        }
-    } else if let Some(obj) = root.as_object_mut() {
-        // Simple key: "prompt"
-        obj.insert(path.to_string(), value);
-    }
+/// Supports nested dot-paths ("headers.Authorization", "metadata.user.email")
+/// and indexed array paths at any depth ("messages[0].content", "a[0].b[1].c").
+/// Object-key escapes match `extract_path()`:
+/// `\.` for literal dots, `\[` / `\]` for literal brackets,
+/// `\\` for literal backslash, and `\*` for literal asterisk.
+/// Returns false if the path cannot be resolved on the existing JSON shape.
+fn set_json_field(root: &mut serde_json::Value, path: &str, value: serde_json::Value) -> bool {
+    // Pseudocode:
+    // 1. Tokenize the path into object keys and array indexes, honoring escapes.
+    // 2. Walk the existing tree without creating missing containers.
+    // 3. Replace the leaf node and return true.
+    // 4. Return false if any segment is missing or has the wrong container type.
+    unimplemented!()
 }
 ```
 
@@ -374,7 +410,7 @@ use_defaults = true
 
 [shield.field_policy]
 LlmCall = ["prompt", "messages[].content"]
-Http = ["body", "url"]
+Http = ["body", "url", "headers.Authorization"]
 DbQuery = ["query"]
 ```
 
@@ -391,12 +427,21 @@ pub struct ShieldSection {
 }
 ```
 
+`DaemonConfig::validate()` also validates `shield.field_policy`:
+- unknown EffectKind keys reject config load
+- invalid path syntax rejects config load
+- duplicate paths reject config load
+- overlapping ancestor/descendant paths reject config load
+- invalid escape sequences reject config load
+- schema-invalid paths reject config load (for example, `Http = ["bodyy"]`)
+- explicit overrides are authoritative and do not fall back to root scanning at runtime
+
 ### Default field policies (hardcoded)
 
 | EffectKind | Scanned fields |
 |---|---|
 | `LlmCall` | `prompt`, `messages[].content` (user role only) |
-| `Http` | `body`, `url`, `headers.*` |
+| `Http` | `body`, `url`, `headers.*` or specific nested paths like `headers.Authorization` |
 | `DbQuery` / `DbWrite` | `query`, `params` |
 | `CliExec` / `SandboxExec` | `command`, `args` |
 | `HumanApproval` / `HumanInput` | `description`, `input` |
@@ -418,7 +463,7 @@ After: Only `prompt` is scanned → ALLOWED (the SQL example in tools is structu
 - `scan_field()` stamps field_path on findings
 - `scan()` leaves field_path as None (backward compat)
 
-**runtime (7 new tests):**
+**runtime (16 new tests):**
 - `extract_scannable_fields` returns correct fields for LlmCall
 - `extract_scannable_fields` returns correct fields for Http
 - `extract_scannable_fields` falls back to full payload for unknown kind using `__root__`
@@ -426,7 +471,16 @@ After: Only `prompt` is scanned → ALLOWED (the SQL example in tools is structu
 - Shield allows injection in non-scanned field (e.g., `tools`)
 - TOML field_policy override works
 - TOML `LlmCall = ["messages[].content"]` still scans user-role messages only
+- TOML `Http = ["headers.Authorization"]` extracts only that nested field
+- Explicit field_policy override with no runtime matches does not fall back to root scanning
+- Redaction preserves string fields as strings even when sanitized bytes are valid JSON
+- `set_json_field()` updates nested dot/array paths and fails closed on shape mismatch
 - Redaction targets only the matched field, rest of JSON unchanged
+- Unknown `shield.field_policy` EffectKind keys are rejected during config validation
+- Invalid field_policy syntax is rejected during config validation
+- Escaped object keys like `headers.X-Trace\.Id` round-trip through extract/write-back
+- Overlapping field_policy paths are rejected during config validation
+- Schema-invalid field_policy paths are rejected during config validation
 
 ### SchedulerRuntime struct changes
 
@@ -481,9 +535,7 @@ impl EffectKind {
 
 ### Known limitations
 
-- Deeply nested array paths (e.g., `a[0].b[1].c`) are not supported in `set_json_field()`
-- TOML `field_policy` does not support `*` wildcards — only `[]` for array iteration
-- Malformed policy paths (e.g., `messages[]content` missing dot) are silently skipped
+- TOML `field_policy` supports object wildcards only at the final segment (`headers.*`)
 - `Custom(String)` variants cannot be individually targeted in TOML field_policy
 
 ### Files touched
@@ -494,5 +546,5 @@ impl EffectKind {
 | `~/ios/zeptoshield/src/lib.rs` | Add `scan_field()` |
 | `~/ios/zeptoshield/src/scanner.rs` | Set `field_path: None` in finding construction |
 | `~/ios/zeptort/src/core/effect.rs` | Add `policy_key()` to `EffectKind` |
-| `~/ios/zeptort/src/kernel/runtime.rs` | Add `shield_field_policy` field, `extract_scannable_fields()`, `json_value_to_scannable_bytes()`, `extract_by_policy()`, `set_json_field()`, updated `shield_scan_effects()`, updated constructors |
-| `~/ios/zeptort/src/daemon/config.rs` | Add `field_policy` to `ShieldSection` |
+| `~/ios/zeptort/src/kernel/runtime.rs` | Add `shield_field_policy` field, `ExtractedField`/`ExtractedValueKind`, `extract_scannable_fields()`, `extract_by_policy()`, `extract_path()`, `set_json_field()`, updated `shield_scan_effects()`, updated constructors |
+| `~/ios/zeptort/src/daemon/config.rs` | Add `field_policy` to `ShieldSection`, plus `field_policy` validation in `DaemonConfig::validate()` |

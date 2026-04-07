@@ -31,13 +31,43 @@ All commands connect to the running daemon's HTTP API.
 
 The dashboard renders data from these endpoints:
 - `GET /processes` → pid, name, state
-- `GET /metrics` → all registered kernel counters (see "Metrics endpoint fix" below)
+- `GET /metrics` → all registered kernel metrics (counters + gauges; see "Metrics endpoint fix" below)
 - `GET /journal/verify` → entries_checked, chain_intact (+ structured error on failure)
 - `GET /approvals` → pending approval list (count)
 
-**Metrics endpoint fix (required):** The current `/metrics` handler in `server.rs` only serializes 8 hardcoded counters. The kernel `Metrics` struct registers all counters (including shield.*, approvals.*, effects.retries, etc.) but the HTTP handler cherry-picks a subset. Fix: change the handler to serialize ALL registered counters from the `Metrics` HashMap, using the dot-notation keys as-is (e.g., `"effects.dispatched": 112`). This is a one-function change in `server.rs`, not a new endpoint.
+**Metrics endpoint fix (required):** The current `/metrics` handler in `server.rs` only serializes 8 hardcoded counters. The kernel `Metrics` struct already supports a generic `snapshot()` view over all registered metrics, including counters and gauges. Fix: change the handler to serialize that full snapshot as a flat JSON object with dot-notation keys as-is (e.g. `"effects.dispatched": 112`, `"processes.active": 3`). Because gauges are signed, metric values should be treated as `i64` in the HTTP response and CLI client. This is a one-function change in `server.rs`, not a new endpoint.
 
-**Journal verify structured error (required):** The current `/journal/verify` endpoint returns an unstructured error string on chain failure. Fix: return `{"chain_intact": false, "error": "chain broken at entry 347: ..."}` so the CLI can display structured output without string parsing.
+**Journal verify structured error (required):** The current `/journal/verify` endpoint returns an unstructured error string on chain failure. Fix: return structured fields so the CLI never has to parse the error string. Required broken-chain shape:
+
+```json
+{
+  "entries_checked": 346,
+  "chain_intact": false,
+  "broken_entry_id": 347,
+  "expected_prefix": "a1b2c3d4",
+  "actual_prefix": "e5f6a7b8",
+  "error": "chain broken at entry 347"
+}
+```
+
+Success remains:
+
+```json
+{
+  "entries_checked": 512,
+  "chain_intact": true
+}
+```
+
+Durability-disabled remains:
+
+```json
+{
+  "entries_checked": 0,
+  "chain_intact": true,
+  "message": "durability is not enabled; verification skipped"
+}
+```
 
 **Tier 2 (future follow-up): New `/status/summary` endpoint** that adds per-process counters, journal entry totals, snapshot counts, supervision stats, effect retries/timeouts/streaming. Not in scope for this spec.
 
@@ -68,7 +98,7 @@ APPROVALS
 
 Rendering rules:
 - SHIELD section hidden when all shield.* metrics are zero (feature not active)
-- APPROVALS section hidden when all approval metrics are zero
+- APPROVALS section hidden only when there are no pending approvals and all approval metrics are zero
 - Process table sorted by PID ascending
 - If daemon returns auth error (401), print "authentication required — use --token" and exit
 
@@ -170,16 +200,22 @@ impl DaemonClient {
     fn approvals(&self) -> Result<Vec<ApprovalInfo>, ClientError>;
 }
 
-/// Typed metrics response — all counters from kernel Metrics.
+/// Typed metrics response — all metrics from kernel Metrics.
 /// Fields use dot-notation keys matching the kernel: "effects.dispatched", "shield.blocked", etc.
-struct MetricsResponse {
-    pub counters: HashMap<String, u64>,
+type MetricsResponse = HashMap<String, i64>;
+
+fn metric(metrics: &MetricsResponse, key: &str) -> i64 {
+    metrics.get(key).copied().unwrap_or(0)
 }
 
-impl MetricsResponse {
-    pub fn get(&self, key: &str) -> u64 {
-        self.counters.get(key).copied().unwrap_or(0)
-    }
+struct VerifyResponse {
+    pub entries_checked: u64,
+    pub chain_intact: bool,
+    pub broken_entry_id: Option<u64>,
+    pub expected_prefix: Option<String>,
+    pub actual_prefix: Option<String>,
+    pub error: Option<String>,
+    pub message: Option<String>,
 }
 
 enum ClientError {
@@ -234,17 +270,21 @@ fn main() {
             // Synchronous — no tokio runtime
             cli::audit::run(&addr, token);
         }
-        Command::Daemon { .. } | Command::Check { .. } => {
+        Command::Daemon { .. } => {
             // Async — needs tokio runtime
             tokio::runtime::Runtime::new().unwrap().block_on(async {
                 // existing daemon startup code
             });
         }
+        Command::Check { .. } => {
+            // Synchronous
+            // existing check code
+        }
     }
 }
 ```
 
-This replaces `#[tokio::main]` with manual runtime construction only for the daemon path.
+This replaces `#[tokio::main]` with manual runtime construction only for the daemon path. `Check`, `Top`, and `Audit` stay synchronous.
 
 ### File Layout
 
@@ -259,14 +299,19 @@ src/cli/              # NEW directory
 
 ### Binary Entry Point
 
-The existing `src/daemon/main.rs` or `src/main.rs` gets extended with clap subcommands:
+The existing [src/main.rs](/Users/dr.noranizaahmad/ios/zeptort/src/main.rs) gets extended with clap subcommands. Keep the current `struct Cli { command: Command }` shape; only add `Top` and `Audit` to `enum Command`.
 
 ```rust
 #[derive(clap::Parser)]
-enum Cli {
-    /// Start the daemon
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(clap::Subcommand)]
+enum Command {
     Daemon { /* existing daemon args */ },
-    /// Show runtime dashboard
+    Check { /* existing check args */ },
     #[cfg(feature = "cli")]
     Top {
         #[arg(long, default_value = "127.0.0.1:9090")]
@@ -278,7 +323,6 @@ enum Cli {
         #[arg(long)]
         live: bool,
     },
-    /// Verify journal hash chain
     #[cfg(feature = "cli")]
     Audit {
         #[arg(long, default_value = "127.0.0.1:9090")]
@@ -315,11 +359,11 @@ enum Cli {
 
 | File | Change |
 |---|---|
-| `Cargo.toml` | Add reqwest, ratatui, crossterm as optional deps; cli/tui features |
+| `Cargo.toml` | Add `blocking` to existing `reqwest`; add ratatui/crossterm optional deps; add cli/tui features |
 | `src/cli/mod.rs` | NEW: subcommand dispatch |
 | `src/cli/client.rs` | NEW: DaemonClient HTTP client |
 | `src/cli/top.rs` | NEW: one-shot + JSON formatting |
 | `src/cli/top_tui.rs` | NEW: live TUI (behind tui feature) |
 | `src/cli/audit.rs` | NEW: journal verify command |
-| `src/main.rs` or `src/daemon/main.rs` | Extend with clap subcommands |
-| `src/lib.rs` | Add `pub mod cli;` (behind cli feature) |
+| `src/main.rs` | Extend with clap subcommands and conditional tokio runtime entry |
+| `src/main.rs` | Wire in `mod cli;` and extend clap subcommands |
