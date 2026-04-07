@@ -620,6 +620,59 @@ impl ExternalProcessManager {
         })
     }
 
+    /// Send a graceful halt request (SIGTERM, then SIGKILL after grace
+    /// period) to a named live process. Returns Ok(true) if the request
+    /// was delivered, Ok(false) if the process is not live (already
+    /// exited or never spawned).
+    pub async fn halt(&self, name: &str) -> Result<bool, String> {
+        self.send_halt(name, HaltKind::Graceful).await
+    }
+
+    /// Immediately SIGKILL a named live process.
+    pub async fn kill(&self, name: &str) -> Result<bool, String> {
+        self.send_halt(name, HaltKind::Immediate).await
+    }
+
+    /// Immediately SIGKILL all live processes. Returns the number killed.
+    pub async fn kill_all(&self) -> usize {
+        let names: Vec<String> = {
+            let live = self.live.lock().await;
+            live.keys().cloned().collect()
+        };
+        let mut killed = 0;
+        for name in names {
+            if self
+                .send_halt(&name, HaltKind::Immediate)
+                .await
+                .unwrap_or(false)
+            {
+                killed += 1;
+            }
+        }
+        killed
+    }
+
+    async fn send_halt(&self, name: &str, kind: HaltKind) -> Result<bool, String> {
+        let live = self.live.lock().await;
+        let Some(child) = live.get(name) else {
+            return Ok(false);
+        };
+        // Mark as Halting in the registry for graceful requests so status
+        // queries reflect the in-progress shutdown.
+        if matches!(kind, HaltKind::Graceful) {
+            if let Ok(Some(mut record)) = self.registry.get_by_name(name) {
+                record.mark_halting();
+                let _ = self.registry.upsert(&record);
+            }
+        }
+        child
+            .halt_tx
+            .send(kind)
+            .await
+            .map_err(|e| format!("send halt to '{name}': {e}"))?;
+        Ok(true)
+    }
+
     /// Wait for a named process to no longer be live. Used by tests to
     /// observe exit deterministically. Returns the final record or None
     /// if the process never existed.
@@ -1126,6 +1179,104 @@ mod tests {
         manager.spawn(spec.clone()).await.unwrap();
         let err = manager.spawn(spec).await.unwrap_err();
         assert!(err.contains("already running"));
+    }
+
+    #[tokio::test]
+    async fn manager_halt_terminates_long_running_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "halt-test".into(),
+            command: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+
+        // Give the child a moment to actually be running before we halt.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let halted = manager.halt("halt-test").await.unwrap();
+        assert!(halted, "halt request should be delivered");
+
+        let record = manager
+            .wait_until_exited("halt-test", std::time::Duration::from_secs(10))
+            .await
+            .expect("record exists");
+        assert_eq!(record.state, ExternalProcessState::Exited);
+        // SIGTERM produces signal=15 on Unix; on a clean grace path the
+        // child may also have exit_code=Some(0) if the shell wraps it. Just
+        // verify the process is no longer running.
+        assert!(
+            record.exit_code.is_some() || record.signal.is_some(),
+            "expected exit_code or signal to be set, got record={record:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_halt_returns_false_for_unknown_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let halted = manager.halt("nonexistent").await.unwrap();
+        assert!(!halted);
+    }
+
+    #[tokio::test]
+    async fn manager_kill_immediate_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "kill-test".into(),
+            command: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let killed = manager.kill("kill-test").await.unwrap();
+        assert!(killed);
+        let record = manager
+            .wait_until_exited("kill-test", std::time::Duration::from_secs(5))
+            .await
+            .expect("record exists");
+        assert_eq!(record.state, ExternalProcessState::Exited);
+        // SIGKILL is signal 9 on Unix.
+        #[cfg(unix)]
+        assert_eq!(record.signal, Some(9));
+    }
+
+    #[tokio::test]
+    async fn manager_kill_all_terminates_every_live_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        for i in 0..3 {
+            let spec = ExternalProcessSpec {
+                name: format!("killall-{i}"),
+                command: "/bin/sleep".into(),
+                args: vec!["60".into()],
+                cwd: PathBuf::from("/tmp"),
+                restart_policy: ExternalRestartPolicy::Never,
+                max_restarts: 0,
+                env: HashMap::new(),
+            };
+            manager.spawn(spec).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let killed_count = manager.kill_all().await;
+        assert_eq!(killed_count, 3);
+        for i in 0..3 {
+            let name = format!("killall-{i}");
+            let record = manager
+                .wait_until_exited(&name, std::time::Duration::from_secs(5))
+                .await
+                .expect("record exists");
+            assert_eq!(record.state, ExternalProcessState::Exited);
+        }
     }
 
     #[tokio::test]
