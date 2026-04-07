@@ -1,5 +1,10 @@
-pub mod client;
-pub mod top;
 pub mod audit;
+pub mod client;
+pub mod halt;
+pub mod kill;
+pub mod ping;
+pub mod run;
+pub mod status;
+pub mod top;
 #[cfg(feature = "tui")]
 pub mod top_tui;

@@ -52,6 +52,78 @@ enum Command {
         #[arg(long, env = "ZEPTORT_TOKEN")]
         token: Option<String>,
     },
+    /// Launch a wrapped external command under daemon supervision (Agent VM)
+    #[cfg(feature = "cli")]
+    Run {
+        /// Daemon address (host:port)
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        addr: String,
+        /// Bearer token for authentication
+        #[arg(long, env = "ZEPTORT_TOKEN")]
+        token: Option<String>,
+        /// Logical agent name (must be unique among live agents)
+        #[arg(long)]
+        name: String,
+        /// Restart policy: never | on-failure | always
+        #[arg(long)]
+        restart: Option<String>,
+        /// Working directory for the wrapped command (defaults to current dir)
+        #[arg(long)]
+        cwd: Option<String>,
+        /// Maximum restart attempts before giving up
+        #[arg(long)]
+        max_restarts: Option<u32>,
+        /// Command and arguments. Use `--` to separate from zeptort flags.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// List wrapped external agents (or detail one by name)
+    #[cfg(feature = "cli")]
+    Status {
+        /// Daemon address (host:port)
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        addr: String,
+        /// Bearer token for authentication
+        #[arg(long, env = "ZEPTORT_TOKEN")]
+        token: Option<String>,
+        /// Optional agent name for detailed view
+        name: Option<String>,
+    },
+    /// Halt a wrapped external agent (SIGTERM, then SIGKILL after grace)
+    #[cfg(feature = "cli")]
+    Halt {
+        /// Daemon address (host:port)
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        addr: String,
+        /// Bearer token for authentication
+        #[arg(long, env = "ZEPTORT_TOKEN")]
+        token: Option<String>,
+        /// Agent name to halt
+        name: String,
+    },
+    /// Kill external agents (use --all to kill every live agent)
+    #[cfg(feature = "cli")]
+    Kill {
+        /// Daemon address (host:port)
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        addr: String,
+        /// Bearer token for authentication
+        #[arg(long, env = "ZEPTORT_TOKEN")]
+        token: Option<String>,
+        /// Kill every live external agent
+        #[arg(long)]
+        all: bool,
+    },
+    /// Check whether the daemon is reachable
+    #[cfg(feature = "cli")]
+    Ping {
+        /// Daemon address (host:port)
+        #[arg(long, default_value = "127.0.0.1:9090")]
+        addr: String,
+        /// Bearer token for authentication
+        #[arg(long, env = "ZEPTORT_TOKEN")]
+        token: Option<String>,
+    },
 }
 
 fn main() {
@@ -113,6 +185,34 @@ fn main() {
         #[cfg(feature = "cli")]
         Command::Audit { addr, token } => {
             zeptort::cli::audit::run(&addr, token);
+        }
+        #[cfg(feature = "cli")]
+        Command::Run {
+            addr,
+            token,
+            name,
+            restart,
+            cwd,
+            max_restarts,
+            command,
+        } => {
+            zeptort::cli::run::run(&addr, token, name, restart, cwd, max_restarts, command);
+        }
+        #[cfg(feature = "cli")]
+        Command::Status { addr, token, name } => {
+            zeptort::cli::status::run(&addr, token, name);
+        }
+        #[cfg(feature = "cli")]
+        Command::Halt { addr, token, name } => {
+            zeptort::cli::halt::run(&addr, token, name);
+        }
+        #[cfg(feature = "cli")]
+        Command::Kill { addr, token, all } => {
+            zeptort::cli::kill::run(&addr, token, all);
+        }
+        #[cfg(feature = "cli")]
+        Command::Ping { addr, token } => {
+            zeptort::cli::ping::run(&addr, token);
         }
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fmt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub type MetricsResponse = HashMap<String, i64>;
 
@@ -32,6 +32,78 @@ pub struct ApprovalInfo {
     pub kind: String,
     #[serde(default)]
     pub description: Option<String>,
+}
+
+// ---- External agent types (Phase 1 of Agent VM) ----
+
+#[derive(Debug, Serialize, Clone)]
+pub struct ExternalSpawnRequest {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restart_policy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_restarts: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ExternalSpawnResponse {
+    pub name: String,
+    pub pid: u32,
+    pub state: String,
+    pub log_file: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ExternalAgentSummary {
+    pub name: String,
+    pub state: String,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub restart_policy: String,
+    pub restart_count: u32,
+    pub max_restarts: u32,
+    #[serde(default)]
+    pub started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub exited_at_ms: Option<u64>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub signal: Option<i32>,
+    pub uptime_ms: u64,
+    pub log_file: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ExternalAgentDetail {
+    #[serde(flatten)]
+    pub summary: ExternalAgentSummary,
+    #[serde(default)]
+    pub recent_log_lines: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ExternalHaltResponse {
+    pub halted: bool,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct ExternalKillAllResponse {
+    pub killed_count: usize,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct PingResponse {
+    pub alive: bool,
+    pub version: String,
+    pub uptime_ms: u64,
 }
 
 #[derive(Debug)]
@@ -119,6 +191,103 @@ impl DaemonClient {
     pub fn approvals(&self) -> Result<Vec<ApprovalInfo>, ClientError> {
         let resp = self.get("/approvals")?;
         resp.json().map_err(|e| ClientError::ParseError(e.to_string()))
+    }
+
+    fn post_json<B: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<R, ClientError> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.client.post(&url).json(body);
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().map_err(|e| {
+            if e.is_connect() {
+                ClientError::ConnectionRefused
+            } else if e.is_timeout() {
+                ClientError::Timeout
+            } else {
+                ClientError::HttpError(0, e.to_string())
+            }
+        })?;
+        if resp.status().as_u16() == 401 {
+            return Err(ClientError::AuthRequired);
+        }
+        if !resp.status().is_success() {
+            return Err(ClientError::HttpError(
+                resp.status().as_u16(),
+                resp.text().unwrap_or_default(),
+            ));
+        }
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
+    }
+
+    fn post_empty<R: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<R, ClientError> {
+        let url = format!("{}{path}", self.base_url);
+        let mut req = self.client.post(&url);
+        if let Some(ref token) = self.token {
+            req = req.bearer_auth(token);
+        }
+        let resp = req.send().map_err(|e| {
+            if e.is_connect() {
+                ClientError::ConnectionRefused
+            } else if e.is_timeout() {
+                ClientError::Timeout
+            } else {
+                ClientError::HttpError(0, e.to_string())
+            }
+        })?;
+        if resp.status().as_u16() == 401 {
+            return Err(ClientError::AuthRequired);
+        }
+        if !resp.status().is_success() {
+            return Err(ClientError::HttpError(
+                resp.status().as_u16(),
+                resp.text().unwrap_or_default(),
+            ));
+        }
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
+    }
+
+    // ---- External agent methods (Phase 1 of Agent VM) ----
+
+    pub fn ping(&self) -> Result<PingResponse, ClientError> {
+        let resp = self.get("/ping")?;
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
+    }
+
+    pub fn spawn_external(
+        &self,
+        req: &ExternalSpawnRequest,
+    ) -> Result<ExternalSpawnResponse, ClientError> {
+        self.post_json("/agents/external", req)
+    }
+
+    pub fn list_external(&self) -> Result<Vec<ExternalAgentSummary>, ClientError> {
+        let resp = self.get("/agents/external")?;
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
+    }
+
+    pub fn get_external(&self, name: &str) -> Result<ExternalAgentDetail, ClientError> {
+        let path = format!("/agents/external/{name}");
+        let resp = self.get(&path)?;
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
+    }
+
+    pub fn halt_external(&self, name: &str) -> Result<ExternalHaltResponse, ClientError> {
+        let path = format!("/agents/external/{name}/halt");
+        self.post_empty(&path)
+    }
+
+    pub fn kill_all_external(&self) -> Result<ExternalKillAllResponse, ClientError> {
+        self.post_empty("/agents/external/kill")
     }
 }
 
