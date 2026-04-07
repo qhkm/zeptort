@@ -1171,6 +1171,32 @@ impl SchedulerRuntime {
             .verify_journal()
     }
 
+    /// Append a single journal entry from outside the kernel scheduler.
+    ///
+    /// Used by `ExternalProcessManager` to record lifecycle events for
+    /// supervised external OS processes (spawn / exit / restart / halt).
+    /// External processes use sentinel `Pid` values that do not collide
+    /// with scheduler-allocated PIDs (which start at 1).
+    ///
+    /// Returns the inserted row id, or an error if durability is not
+    /// enabled or the underlying journal append failed.
+    pub fn append_external_journal_entry(
+        &self,
+        entry_type: crate::durability::journal::JournalEntryType,
+        payload: Option<Vec<u8>>,
+    ) -> Result<i64, String> {
+        let executor = self
+            .turn_executor
+            .as_ref()
+            .ok_or_else(|| "durability is not enabled".to_string())?;
+        let entry =
+            crate::durability::journal::JournalEntry::new(Pid::from_raw(0), entry_type, payload);
+        executor
+            .journal()
+            .append(&entry)
+            .map_err(|e| format!("append external journal entry: {e}"))
+    }
+
     /// Mutable access to the engine.
     pub fn engine_mut(&mut self) -> &mut SchedulerEngine {
         &mut self.engine

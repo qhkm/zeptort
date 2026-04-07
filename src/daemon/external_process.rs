@@ -477,6 +477,33 @@ pub struct SpawnOutcome {
     pub log_file: PathBuf,
 }
 
+/// Trait abstracting "append a journal entry for external process lifecycle".
+///
+/// This avoids a hard dependency from `ExternalProcessManager` on the
+/// `SchedulerRuntime` type. Tests can implement a no-op or capturing fake
+/// without needing a full runtime. Production wires it to a SharedRuntime
+/// via `RuntimeJournalSink`.
+pub trait ExternalJournalSink: Send + Sync {
+    fn append(
+        &self,
+        entry_type: crate::durability::journal::JournalEntryType,
+        payload: Option<Vec<u8>>,
+    );
+}
+
+/// No-op sink: drops all journal entries. Used by tests that don't care
+/// about journal integration.
+pub struct NullJournalSink;
+
+impl ExternalJournalSink for NullJournalSink {
+    fn append(
+        &self,
+        _entry_type: crate::durability::journal::JournalEntryType,
+        _payload: Option<Vec<u8>>,
+    ) {
+    }
+}
+
 /// Owns the registry, the live-children map, and per-process watcher tasks.
 ///
 /// One `ExternalProcessManager` instance is created when the daemon starts.
@@ -489,18 +516,37 @@ pub struct ExternalProcessManager {
     log_dir: PathBuf,
     grace_ms: u64,
     daemon_addr: Option<String>,
+    journal_sink: Arc<dyn ExternalJournalSink>,
 }
 
 impl ExternalProcessManager {
-    /// Construct a manager. `log_dir` will be created on first spawn if
-    /// it does not exist. `daemon_addr` (if set) is exported as
-    /// `ZEPTORT_DAEMON_ADDR` to wrapped processes for Phase 2 cooperative
-    /// reporting.
+    /// Construct a manager with a no-op journal sink. Useful for tests
+    /// and for daemons running without durability enabled.
     pub fn new(
         registry: Arc<ExternalProcessRegistry>,
         log_dir: PathBuf,
         grace_ms: u64,
         daemon_addr: Option<String>,
+    ) -> Self {
+        Self::new_with_sink(
+            registry,
+            log_dir,
+            grace_ms,
+            daemon_addr,
+            Arc::new(NullJournalSink),
+        )
+    }
+
+    /// Construct a manager with an explicit journal sink. The sink is
+    /// invoked once per lifecycle transition (spawn, exit, restart, halt
+    /// requested) so the kernel's hash-chained journal covers external
+    /// process events too.
+    pub fn new_with_sink(
+        registry: Arc<ExternalProcessRegistry>,
+        log_dir: PathBuf,
+        grace_ms: u64,
+        daemon_addr: Option<String>,
+        journal_sink: Arc<dyn ExternalJournalSink>,
     ) -> Self {
         Self {
             registry,
@@ -508,6 +554,7 @@ impl ExternalProcessManager {
             log_dir,
             grace_ms,
             daemon_addr,
+            journal_sink,
         }
     }
 
@@ -572,6 +619,22 @@ impl ExternalProcessManager {
             live.insert(spec.name.clone(), LiveChild { pid, halt_tx });
         }
 
+        // Journal the spawn event before kicking off the watcher.
+        let spawn_payload = serde_json::json!({
+            "event": "external_spawn",
+            "name": spec.name,
+            "command": spec.command,
+            "args": spec.args,
+            "pid": pid,
+            "started_at_ms": now_ms,
+            "restart_policy": spec.restart_policy.to_string(),
+            "max_restarts": spec.max_restarts,
+        });
+        self.journal_sink.append(
+            crate::durability::journal::JournalEntryType::ProcessSpawned,
+            Some(serde_json::to_vec(&spawn_payload).unwrap_or_default()),
+        );
+
         // Spawn the watcher task. The watcher owns the Child and is
         // responsible for waiting on exit, processing halt requests, and
         // restarting per the spec's restart_policy.
@@ -582,6 +645,7 @@ impl ExternalProcessManager {
             log_file: log_file_path.clone(),
             grace_ms: self.grace_ms,
             daemon_addr: self.daemon_addr.clone(),
+            journal_sink: self.journal_sink.clone(),
         };
         tokio::spawn(watch_and_supervise(child, halt_rx, watcher_ctx));
 
@@ -642,6 +706,21 @@ impl ExternalProcessManager {
             .send(kind)
             .await
             .map_err(|e| format!("send halt to '{name}': {e}"))?;
+
+        // Journal the operator action.
+        let payload = serde_json::json!({
+            "event": "external_halt_requested",
+            "name": name,
+            "kind": match kind {
+                HaltKind::Graceful => "graceful",
+                HaltKind::Immediate => "immediate",
+            },
+            "requested_at_ms": current_millis(),
+        });
+        self.journal_sink.append(
+            crate::durability::journal::JournalEntryType::MessageReceived,
+            Some(serde_json::to_vec(&payload).unwrap_or_default()),
+        );
         Ok(true)
     }
 
@@ -679,6 +758,7 @@ struct WatcherContext {
     log_file: PathBuf,
     grace_ms: u64,
     daemon_addr: Option<String>,
+    journal_sink: Arc<dyn ExternalJournalSink>,
 }
 
 /// Open the log file in append mode and launch the OS-level child.
@@ -817,6 +897,20 @@ async fn watch_and_supervise(
             }
         };
 
+        // Journal the exit event.
+        let exit_payload = serde_json::json!({
+            "event": "external_exit",
+            "name": name,
+            "exit_code": exit_code,
+            "signal": signal,
+            "exited_at_ms": now_ms,
+            "restart_count": record_after_exit.as_ref().map(|r| r.restart_count).unwrap_or(0),
+        });
+        ctx.journal_sink.append(
+            crate::durability::journal::JournalEntryType::ProcessExited,
+            Some(serde_json::to_vec(&exit_payload).unwrap_or_default()),
+        );
+
         // Decide whether to restart.
         let should_restart = ctx.spec.restart_policy.should_restart(exit_code);
         let exhausted = record_after_exit
@@ -863,6 +957,18 @@ async fn watch_and_supervise(
                 if let Err(e) = ctx.registry.upsert(&updated) {
                     tracing::warn!(name = %name, error = %e, "failed to persist restart record");
                 }
+                // Journal the restart event.
+                let restart_payload = serde_json::json!({
+                    "event": "external_restart",
+                    "name": name,
+                    "new_pid": new_pid,
+                    "restart_count": updated.restart_count,
+                    "restarted_at_ms": started_at,
+                });
+                ctx.journal_sink.append(
+                    crate::durability::journal::JournalEntryType::ChildRestarted,
+                    Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
+                );
                 let (new_halt_tx, new_halt_rx) = tokio::sync::mpsc::channel::<HaltKind>(1);
                 {
                     let mut live = ctx.live.lock().await;
@@ -1246,6 +1352,51 @@ mod tests {
         Arc::new(ExternalProcessManager::new(registry, log_dir, 5_000, None))
     }
 
+    /// Capturing journal sink: collects every event for assertion.
+    #[derive(Default)]
+    struct CapturingSink {
+        events: std::sync::Mutex<
+            Vec<(crate::durability::journal::JournalEntryType, serde_json::Value)>,
+        >,
+    }
+
+    impl CapturingSink {
+        fn snapshot(
+            &self,
+        ) -> Vec<(crate::durability::journal::JournalEntryType, serde_json::Value)> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl ExternalJournalSink for CapturingSink {
+        fn append(
+            &self,
+            entry_type: crate::durability::journal::JournalEntryType,
+            payload: Option<Vec<u8>>,
+        ) {
+            let value = payload
+                .as_deref()
+                .and_then(|bytes| serde_json::from_slice(bytes).ok())
+                .unwrap_or(serde_json::Value::Null);
+            self.events.lock().unwrap().push((entry_type, value));
+        }
+    }
+
+    fn make_manager_with_capture(
+        log_dir: PathBuf,
+    ) -> (Arc<ExternalProcessManager>, Arc<CapturingSink>) {
+        let registry = Arc::new(open_test_registry());
+        let sink = Arc::new(CapturingSink::default());
+        let manager = Arc::new(ExternalProcessManager::new_with_sink(
+            registry,
+            log_dir,
+            5_000,
+            None,
+            sink.clone(),
+        ));
+        (manager, sink)
+    }
+
     #[tokio::test]
     async fn manager_spawn_echo_writes_log_and_exits() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1436,6 +1587,144 @@ mod tests {
             .expect("record exists");
         assert_eq!(record.exit_code, Some(0));
         assert_eq!(record.restart_count, 0);
+    }
+
+    #[tokio::test]
+    async fn manager_journals_spawn_and_exit_events() {
+        use crate::durability::journal::JournalEntryType;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manager, sink) = make_manager_with_capture(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "journal-spawn-test".into(),
+            command: "/bin/echo".into(),
+            args: vec!["hi".into()],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        manager
+            .wait_until_exited("journal-spawn-test", std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        let events = sink.snapshot();
+        let kinds: Vec<_> = events.iter().map(|(k, _)| k.clone()).collect();
+        assert!(
+            kinds.contains(&JournalEntryType::ProcessSpawned),
+            "missing ProcessSpawned: {kinds:?}"
+        );
+        assert!(
+            kinds.contains(&JournalEntryType::ProcessExited),
+            "missing ProcessExited: {kinds:?}"
+        );
+
+        // Verify spawn payload contents.
+        let spawn_payload = events
+            .iter()
+            .find(|(k, _)| *k == JournalEntryType::ProcessSpawned)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(spawn_payload["event"], "external_spawn");
+        assert_eq!(spawn_payload["name"], "journal-spawn-test");
+        assert_eq!(spawn_payload["command"], "/bin/echo");
+        assert!(spawn_payload["pid"].as_u64().unwrap() > 0);
+
+        // Verify exit payload contents.
+        let exit_payload = events
+            .iter()
+            .find(|(k, _)| *k == JournalEntryType::ProcessExited)
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(exit_payload["event"], "external_exit");
+        assert_eq!(exit_payload["name"], "journal-spawn-test");
+        assert_eq!(exit_payload["exit_code"], 0);
+    }
+
+    #[tokio::test]
+    async fn manager_journals_restart_event() {
+        use crate::durability::journal::JournalEntryType;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manager, sink) = make_manager_with_capture(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "journal-restart-test".into(),
+            command: "/usr/bin/false".into(),
+            args: vec![],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::OnFailure,
+            max_restarts: 1,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        manager
+            .wait_until_exited("journal-restart-test", std::time::Duration::from_secs(15))
+            .await
+            .unwrap();
+
+        let kinds: Vec<_> = sink.snapshot().iter().map(|(k, _)| k.clone()).collect();
+        assert!(
+            kinds
+                .iter()
+                .filter(|&k| *k == JournalEntryType::ProcessSpawned)
+                .count()
+                == 1,
+            "expected 1 ProcessSpawned event, got: {kinds:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .filter(|&k| *k == JournalEntryType::ChildRestarted)
+                .count()
+                == 1,
+            "expected 1 ChildRestarted event, got: {kinds:?}"
+        );
+        // 2 exits: original + 1 restart
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&k| *k == JournalEntryType::ProcessExited)
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_journals_halt_request() {
+        use crate::durability::journal::JournalEntryType;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (manager, sink) = make_manager_with_capture(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "journal-halt-test".into(),
+            command: "/bin/sleep".into(),
+            args: vec!["60".into()],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        manager.halt("journal-halt-test").await.unwrap();
+        manager
+            .wait_until_exited("journal-halt-test", std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+
+        let events = sink.snapshot();
+        let halt_event = events
+            .iter()
+            .find(|(k, v)| {
+                *k == JournalEntryType::MessageReceived && v["event"] == "external_halt_requested"
+            })
+            .expect("expected halt request journal entry");
+        assert_eq!(halt_event.1["name"], "journal-halt-test");
+        assert_eq!(halt_event.1["kind"], "graceful");
     }
 
     #[test]
