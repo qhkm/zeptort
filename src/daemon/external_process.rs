@@ -459,8 +459,10 @@ pub enum HaltKind {
     Immediate,
 }
 
-/// In-memory handle to a live child process. Held only while the child is
-/// alive — once the watcher task observes exit, it removes the entry.
+/// In-memory handle to a live child process. The watcher task removes
+/// the entry when the child exits and is not eligible for a restart;
+/// during a restart it updates `pid` and `halt_tx` in place so HTTP halt
+/// requests target the new child.
 struct LiveChild {
     pid: u32,
     halt_tx: tokio::sync::mpsc::Sender<HaltKind>,
@@ -533,8 +535,8 @@ impl ExternalProcessManager {
 
     /// Spawn a new external process. Persists a record to the registry,
     /// launches the child via `tokio::process::Command`, redirects stdout
-    /// and stderr to a log file, and starts a watcher task that updates
-    /// the registry when the child exits.
+    /// and stderr to a log file, and starts a watcher task that supervises
+    /// the child (restart, halt, exit).
     ///
     /// Returns the assigned OS PID and log file path. Errors if the spec
     /// is invalid, the log file cannot be created, or the command cannot
@@ -553,38 +555,9 @@ impl ExternalProcessManager {
         let expanded_log_dir = Self::expand_log_dir(&self.log_dir);
         std::fs::create_dir_all(&expanded_log_dir)
             .map_err(|e| format!("create log dir {}: {e}", expanded_log_dir.display()))?;
-
         let log_file_path = expanded_log_dir.join(format!("{}.log", spec.name));
-        let stdout_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_file_path)
-            .map_err(|e| format!("open log file {}: {e}", log_file_path.display()))?;
-        let stderr_file = stdout_file
-            .try_clone()
-            .map_err(|e| format!("clone log file handle: {e}"))?;
 
-        let mut command = tokio::process::Command::new(&spec.command);
-        command
-            .args(&spec.args)
-            .current_dir(&spec.cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(stdout_file))
-            .stderr(Stdio::from(stderr_file))
-            .env("ZEPTORT_AGENT_NAME", &spec.name);
-        if let Some(addr) = &self.daemon_addr {
-            command.env("ZEPTORT_DAEMON_ADDR", addr);
-        }
-        for (k, v) in &spec.env {
-            command.env(k, v);
-        }
-
-        let child = command
-            .spawn()
-            .map_err(|e| format!("spawn command '{}': {e}", spec.command))?;
-        let pid = child
-            .id()
-            .ok_or_else(|| "spawned child has no PID (already exited?)".to_string())?;
+        let (child, pid) = spawn_os_child(&spec, &log_file_path, self.daemon_addr.as_deref())?;
         let now_ms = current_millis();
 
         // Persist the new record in Running state.
@@ -599,19 +572,18 @@ impl ExternalProcessManager {
             live.insert(spec.name.clone(), LiveChild { pid, halt_tx });
         }
 
-        // Spawn the watcher task. The watcher owns the Child until it exits.
-        let registry = self.registry.clone();
-        let live_handle = self.live.clone();
-        let name_for_watcher = spec.name.clone();
-        let grace_ms = self.grace_ms;
-        tokio::spawn(watch_child(
-            child,
-            halt_rx,
-            registry,
-            live_handle,
-            name_for_watcher,
-            grace_ms,
-        ));
+        // Spawn the watcher task. The watcher owns the Child and is
+        // responsible for waiting on exit, processing halt requests, and
+        // restarting per the spec's restart_policy.
+        let watcher_ctx = WatcherContext {
+            registry: self.registry.clone(),
+            live: self.live.clone(),
+            spec: spec.clone(),
+            log_file: log_file_path.clone(),
+            grace_ms: self.grace_ms,
+            daemon_addr: self.daemon_addr.clone(),
+        };
+        tokio::spawn(watch_and_supervise(child, halt_rx, watcher_ctx));
 
         Ok(SpawnOutcome {
             name: spec.name,
@@ -698,35 +670,78 @@ impl ExternalProcessManager {
     }
 }
 
-async fn watch_child(
-    mut child: tokio::process::Child,
-    mut halt_rx: tokio::sync::mpsc::Receiver<HaltKind>,
+/// Context plumbed into the per-child watcher task. Holds everything the
+/// watcher needs to manage the child's full lifecycle (wait, halt, restart).
+struct WatcherContext {
     registry: Arc<ExternalProcessRegistry>,
     live: Arc<AsyncMutex<HashMap<String, LiveChild>>>,
-    name: String,
+    spec: ExternalProcessSpec,
+    log_file: PathBuf,
     grace_ms: u64,
-) {
-    let pid = child.id();
+    daemon_addr: Option<String>,
+}
 
-    // Outer loop: we may receive a halt request while the child is still
-    // running. After handling it, we go back to waiting on `child.wait()`.
-    let exit_status = loop {
+/// Open the log file in append mode and launch the OS-level child.
+/// Used by both initial spawn and restart paths. Returns the spawned
+/// `Child` plus its OS PID.
+fn spawn_os_child(
+    spec: &ExternalProcessSpec,
+    log_file_path: &Path,
+    daemon_addr: Option<&str>,
+) -> Result<(tokio::process::Child, u32), String> {
+    let stdout_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_file_path)
+        .map_err(|e| format!("open log file {}: {e}", log_file_path.display()))?;
+    let stderr_file = stdout_file
+        .try_clone()
+        .map_err(|e| format!("clone log file handle: {e}"))?;
+
+    let mut command = tokio::process::Command::new(&spec.command);
+    command
+        .args(&spec.args)
+        .current_dir(&spec.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .env("ZEPTORT_AGENT_NAME", &spec.name);
+    if let Some(addr) = daemon_addr {
+        command.env("ZEPTORT_DAEMON_ADDR", addr);
+    }
+    for (k, v) in &spec.env {
+        command.env(k, v);
+    }
+    let child = command
+        .spawn()
+        .map_err(|e| format!("spawn command '{}': {e}", spec.command))?;
+    let pid = child
+        .id()
+        .ok_or_else(|| "spawned child has no PID (already exited?)".to_string())?;
+    Ok((child, pid))
+}
+
+/// Wait for one of: child exit, halt request. On halt, send the appropriate
+/// signal and wait for the child to actually exit. Returns the exit status.
+async fn run_until_exit(
+    child: &mut tokio::process::Child,
+    halt_rx: &mut tokio::sync::mpsc::Receiver<HaltKind>,
+    grace_ms: u64,
+) -> std::io::Result<std::process::ExitStatus> {
+    let pid = child.id();
+    loop {
         tokio::select! {
-            res = child.wait() => {
-                break res;
-            }
+            res = child.wait() => return res,
             Some(kind) = halt_rx.recv() => {
                 match kind {
                     HaltKind::Graceful => {
                         if let Some(pid) = pid {
                             send_sigterm(pid);
                         }
-                        // Wait grace period for the child to exit on its own.
                         let grace = std::time::Duration::from_millis(grace_ms);
                         tokio::select! {
-                            res = child.wait() => break res,
+                            res = child.wait() => return res,
                             _ = tokio::time::sleep(grace) => {
-                                // Grace period elapsed; force kill.
                                 let _ = child.start_kill();
                             }
                         }
@@ -737,10 +752,11 @@ async fn watch_child(
                 }
             }
         }
-    };
+    }
+}
 
-    let now_ms = current_millis();
-    let (exit_code, signal) = match exit_status {
+fn extract_exit(status: std::io::Result<std::process::ExitStatus>) -> (Option<i32>, Option<i32>) {
+    match status {
         Ok(status) => {
             #[cfg(unix)]
             {
@@ -752,23 +768,121 @@ async fn watch_child(
                 (status.code(), None)
             }
         }
-        Err(e) => {
-            tracing::warn!(name = %name, error = %e, "child wait failed");
-            (None, None)
-        }
-    };
+        Err(_) => (None, None),
+    }
+}
 
-    // Update the registry with the exit outcome.
-    if let Ok(Some(mut record)) = registry.get_by_name(&name) {
-        record.mark_exited(exit_code, signal, now_ms);
-        if let Err(e) = registry.upsert(&record) {
-            tracing::warn!(name = %name, error = %e, "failed to persist exit record");
+/// Exponential backoff: 100ms * 2^n, capped at 30s.
+fn restart_backoff(restart_count: u32) -> std::time::Duration {
+    let base_ms: u64 = 100;
+    let factor: u64 = 1u64.checked_shl(restart_count.min(20)).unwrap_or(u64::MAX);
+    let total_ms = base_ms.saturating_mul(factor).min(30_000);
+    std::time::Duration::from_millis(total_ms)
+}
+
+/// Top-level watcher task. Owns the child until it exits and is no longer
+/// eligible for restart. On restart, re-spawns the child via `spawn_os_child`
+/// and updates the in-place LiveChild entry so external halt requests target
+/// the new child.
+async fn watch_and_supervise(
+    initial_child: tokio::process::Child,
+    initial_halt_rx: tokio::sync::mpsc::Receiver<HaltKind>,
+    ctx: WatcherContext,
+) {
+    let mut child = initial_child;
+    let mut halt_rx = initial_halt_rx;
+    let name = ctx.spec.name.clone();
+
+    loop {
+        let exit_status = run_until_exit(&mut child, &mut halt_rx, ctx.grace_ms).await;
+        let now_ms = current_millis();
+        let (exit_code, signal) = extract_exit(exit_status);
+
+        // Update registry with exit outcome.
+        let record_after_exit = match ctx.registry.get_by_name(&name) {
+            Ok(Some(mut record)) => {
+                record.mark_exited(exit_code, signal, now_ms);
+                if let Err(e) = ctx.registry.upsert(&record) {
+                    tracing::warn!(name = %name, error = %e, "failed to persist exit record");
+                }
+                Some(record)
+            }
+            Ok(None) => {
+                tracing::warn!(name = %name, "record vanished from registry during watch");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(name = %name, error = %e, "registry lookup failed");
+                None
+            }
+        };
+
+        // Decide whether to restart.
+        let should_restart = ctx.spec.restart_policy.should_restart(exit_code);
+        let exhausted = record_after_exit
+            .as_ref()
+            .map(|r| r.restart_exhausted())
+            .unwrap_or(true);
+
+        if !should_restart || exhausted {
+            // Terminal exit. Remove the live entry and end the watcher task.
+            if exhausted && should_restart {
+                tracing::warn!(
+                    name = %name,
+                    restart_count = record_after_exit.as_ref().map(|r| r.restart_count).unwrap_or(0),
+                    max = ctx.spec.max_restarts,
+                    "external process exhausted restart budget; giving up"
+                );
+            }
+            let mut live = ctx.live.lock().await;
+            live.remove(&name);
+            return;
+        }
+
+        // Restart path: prepare a new record with bumped restart_count, sleep
+        // for backoff, then re-spawn.
+        let mut prepared = record_after_exit.unwrap();
+        prepared.prepare_restart();
+        if let Err(e) = ctx.registry.upsert(&prepared) {
+            tracing::warn!(name = %name, error = %e, "failed to persist prepare_restart");
+        }
+        let backoff = restart_backoff(prepared.restart_count);
+        tracing::info!(
+            name = %name,
+            restart_count = prepared.restart_count,
+            backoff_ms = backoff.as_millis() as u64,
+            "scheduling external process restart"
+        );
+        tokio::time::sleep(backoff).await;
+
+        match spawn_os_child(&ctx.spec, &ctx.log_file, ctx.daemon_addr.as_deref()) {
+            Ok((new_child, new_pid)) => {
+                let started_at = current_millis();
+                let mut updated = prepared;
+                updated.mark_running(new_pid, started_at);
+                if let Err(e) = ctx.registry.upsert(&updated) {
+                    tracing::warn!(name = %name, error = %e, "failed to persist restart record");
+                }
+                let (new_halt_tx, new_halt_rx) = tokio::sync::mpsc::channel::<HaltKind>(1);
+                {
+                    let mut live = ctx.live.lock().await;
+                    if let Some(slot) = live.get_mut(&name) {
+                        slot.pid = new_pid;
+                        slot.halt_tx = new_halt_tx;
+                    }
+                }
+                child = new_child;
+                halt_rx = new_halt_rx;
+                // Loop back to wait for the new child to exit.
+            }
+            Err(e) => {
+                tracing::error!(name = %name, error = %e, "restart spawn failed; giving up");
+                let mut live = ctx.live.lock().await;
+                live.remove(&name);
+                return;
+            }
         }
     }
-
-    // Remove from live map.
-    let mut live = live.lock().await;
-    live.remove(&name);
 }
 
 /// Send SIGTERM to a PID via libc. No-op on non-Unix targets (where SIGTERM
@@ -1248,6 +1362,95 @@ mod tests {
         // SIGKILL is signal 9 on Unix.
         #[cfg(unix)]
         assert_eq!(record.signal, Some(9));
+    }
+
+    #[tokio::test]
+    async fn manager_on_failure_policy_restarts_until_max() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "restart-test".into(),
+            command: "/usr/bin/false".into(), // exits 1 immediately
+            args: vec![],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::OnFailure,
+            max_restarts: 2,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        // After all restarts, the process should give up. Backoff is
+        // 100ms * 2^n: restart 1 = 200ms, restart 2 = 400ms. Plus the
+        // initial run + 2 restart runs ≈ 700ms total in worst case.
+        let record = manager
+            .wait_until_exited("restart-test", std::time::Duration::from_secs(15))
+            .await
+            .expect("record exists");
+        assert_eq!(record.state, ExternalProcessState::Exited);
+        assert_eq!(record.exit_code, Some(1));
+        assert_eq!(
+            record.restart_count, 2,
+            "expected 2 restarts before giving up, got {}",
+            record.restart_count
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_never_policy_does_not_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "never-restart-test".into(),
+            command: "/usr/bin/false".into(),
+            args: vec![],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 5,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        let record = manager
+            .wait_until_exited("never-restart-test", std::time::Duration::from_secs(5))
+            .await
+            .expect("record exists");
+        assert_eq!(record.exit_code, Some(1));
+        assert_eq!(record.restart_count, 0);
+    }
+
+    #[tokio::test]
+    async fn manager_on_failure_policy_skips_restart_on_clean_exit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "clean-exit-test".into(),
+            command: "/usr/bin/true".into(), // exits 0
+            args: vec![],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::OnFailure,
+            max_restarts: 5,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        let record = manager
+            .wait_until_exited("clean-exit-test", std::time::Duration::from_secs(5))
+            .await
+            .expect("record exists");
+        assert_eq!(record.exit_code, Some(0));
+        assert_eq!(record.restart_count, 0);
+    }
+
+    #[test]
+    fn restart_backoff_is_exponential_capped() {
+        assert_eq!(restart_backoff(0), std::time::Duration::from_millis(100));
+        assert_eq!(restart_backoff(1), std::time::Duration::from_millis(200));
+        assert_eq!(restart_backoff(2), std::time::Duration::from_millis(400));
+        assert_eq!(restart_backoff(3), std::time::Duration::from_millis(800));
+        // 100ms * 2^9 = 51200ms, capped to 30000ms
+        assert_eq!(restart_backoff(9), std::time::Duration::from_millis(30_000));
+        // Very large value: still capped, no overflow
+        assert_eq!(
+            restart_backoff(100),
+            std::time::Duration::from_millis(30_000)
+        );
     }
 
     #[tokio::test]
