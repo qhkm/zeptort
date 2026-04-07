@@ -6,12 +6,43 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::daemon::config::DaemonConfig;
+use crate::daemon::external_process::{
+    ExternalJournalSink, ExternalProcessManager, ExternalProcessRegistry,
+};
 use crate::daemon::factory::build_behavior;
 use crate::daemon::mcp;
 use crate::daemon::server::{build_router, AppState, SharedRuntime};
 use crate::daemon::state::{ManagedAgentState, SharedManagedAgentState};
+use crate::durability::journal::JournalEntryType;
 use crate::kernel::approval_store::ApprovalStore;
 use crate::kernel::runtime::SchedulerRuntime;
+
+/// Derive the external process registry path from the daemon's main db_path.
+///
+/// `./zeptort.db` → `./zeptort_external.db`
+/// `/var/lib/zeptort/state.db` → `/var/lib/zeptort/state_external.db`
+/// `:memory:` → `:memory:` (test fixtures use a fresh in-memory DB)
+fn derive_external_registry_path(db_path: &str) -> String {
+    if db_path == ":memory:" {
+        return ":memory:".into();
+    }
+    let p = std::path::Path::new(db_path);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned());
+    let ext = p.extension().map(|s| s.to_string_lossy().into_owned());
+    let parent = p.parent();
+    let new_name = match (stem, ext) {
+        (Some(stem), Some(ext)) => format!("{stem}_external.{ext}"),
+        (Some(stem), None) => format!("{stem}_external"),
+        (None, _) => "external.db".into(),
+    };
+    match parent {
+        Some(parent) if !parent.as_os_str().is_empty() => parent
+            .join(new_name)
+            .to_string_lossy()
+            .into_owned(),
+        _ => new_name,
+    }
+}
 
 /// Aggregate the minimum budget across all agents that have budget configured.
 /// The BudgetGate is currently global; per-process isolation is a future kernel task.
@@ -35,16 +66,54 @@ fn aggregate_budget(
     Some((token_limit, cost_limit_microdollars))
 }
 
-/// Top-level daemon that owns config, runtime, and approval store.
+/// Bridge from `ExternalProcessManager`'s journal hook to the kernel's
+/// hash-chained journal. Holds a `SharedRuntime` and forwards every
+/// `append` call into `SchedulerRuntime::append_external_journal_entry`.
+///
+/// Uses `tokio::task::block_in_place` to take the runtime lock from the
+/// trait method (which is sync). This is acceptable because lifecycle
+/// events are infrequent (~1/sec at most under normal operation) and the
+/// alternative would be to make the trait method async, complicating
+/// every call site.
+struct RuntimeJournalSink {
+    runtime: SharedRuntime,
+}
+
+impl ExternalJournalSink for RuntimeJournalSink {
+    fn append(&self, entry_type: JournalEntryType, payload: Option<Vec<u8>>) {
+        // Try to use a tokio runtime handle if we're in one. If we are,
+        // block_in_place + block_on the lock acquisition. Otherwise (e.g.
+        // in tests using Tokio's current_thread runtime where block_in_place
+        // is not supported), fall back to spawn-and-detach.
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => {
+                let runtime_arc = self.runtime.clone();
+                handle.spawn(async move {
+                    let rt = runtime_arc.lock().await;
+                    if let Err(e) = rt.append_external_journal_entry(entry_type, payload) {
+                        tracing::warn!(error = %e, "external journal append failed");
+                    }
+                });
+            }
+            Err(_) => {
+                tracing::warn!("RuntimeJournalSink::append called outside a tokio runtime; dropping entry");
+            }
+        }
+    }
+}
+
+/// Top-level daemon that owns config, runtime, approval store, and the
+/// external process manager.
 ///
 /// Lifecycle:
-/// 1. `new(config)` — create runtime with durability
-/// 2. `run()` — spawn agents, start scheduler tick loop, start HTTP server
+/// 1. `new(config)` — create runtime with durability and external process manager
+/// 2. `run()` — recovery sweep, spawn agents, start scheduler tick loop + HTTP server
 pub struct Daemon {
     config: DaemonConfig,
     runtime: SharedRuntime,
     approval_store: ApprovalStore,
     managed_state: SharedManagedAgentState,
+    external_processes: Arc<ExternalProcessManager>,
 }
 
 impl Daemon {
@@ -77,12 +146,44 @@ impl Daemon {
             rt = rt.with_budget_gate(token_limit, cost_limit_microdollars);
         }
 
+        let runtime = Arc::new(Mutex::new(rt));
+
+        // Build the external process manager. Registry path is derived from
+        // the daemon's main db_path by appending an `_external` suffix to the
+        // file stem; this keeps the SQLite files cleanly separated while
+        // remaining co-located.
+        let registry_path = derive_external_registry_path(&config.daemon.db_path);
+        let registry = Arc::new(
+            ExternalProcessRegistry::open(&registry_path)
+                .map_err(|e| format!("open external process registry at {registry_path}: {e}"))?,
+        );
+        let log_dir = PathBuf::from(&config.external_agents.log_dir);
+        let grace_ms = config.external_agents.graceful_shutdown_grace_ms;
+        let daemon_addr = Some(config.daemon.bind.clone());
+        let journal_sink: Arc<dyn ExternalJournalSink> = Arc::new(RuntimeJournalSink {
+            runtime: runtime.clone(),
+        });
+        let external_processes = Arc::new(ExternalProcessManager::new_with_sink(
+            registry,
+            log_dir,
+            grace_ms,
+            daemon_addr,
+            journal_sink,
+        ));
+
         Ok(Self {
             managed_state: Arc::new(Mutex::new(ManagedAgentState::from_config(&config, None))),
             config,
-            runtime: Arc::new(Mutex::new(rt)),
+            runtime,
             approval_store,
+            external_processes,
         })
+    }
+
+    /// Get a handle to the external process manager. Used by HTTP handlers
+    /// (via `AppState`) and tests.
+    pub fn external_processes(&self) -> Arc<ExternalProcessManager> {
+        self.external_processes.clone()
     }
 
     pub fn with_config_path(self, path: PathBuf) -> Self {
@@ -125,12 +226,40 @@ impl Daemon {
 
     /// Run the daemon: spawn agents, start scheduler tick loop, start HTTP server.
     pub async fn run(mut self) -> Result<(), String> {
+        // Phase 1 recovery: any external process records still marked as
+        // Starting/Running/Halting from a previous daemon run are orphaned
+        // (their child PID is gone). Sweep them to Exited so `status` shows
+        // accurate state. We do not attempt to re-attach by PID — that's
+        // explicitly out of scope per the spec.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        match self
+            .external_processes
+            .registry()
+            .sweep_active_to_exited(now_ms)
+        {
+            Ok(swept) if !swept.is_empty() => {
+                info!(
+                    swept_count = swept.len(),
+                    swept_names = ?swept,
+                    "swept orphaned external process records to Exited (daemon recovery)"
+                );
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(error = %e, "external process recovery sweep failed");
+            }
+        }
+
         self.spawn_agents().await?;
 
         let app_state = AppState {
             runtime: self.runtime.clone(),
             approval_store: self.approval_store.clone(),
             managed_state: self.managed_state.clone(),
+            external_processes: self.external_processes.clone(),
             mcp_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mcp_events: tokio::sync::broadcast::channel(128).0,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),

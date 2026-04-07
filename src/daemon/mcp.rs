@@ -1361,14 +1361,23 @@ mod tests {
     use tower::ServiceExt;
 
     fn make_state() -> AppState {
+        use crate::daemon::external_process::{ExternalProcessManager, ExternalProcessRegistry};
         let approval_store = ApprovalStore::new();
         let (mcp_events, _) = tokio::sync::broadcast::channel(128);
+        let external_registry = Arc::new(ExternalProcessRegistry::open(":memory:").unwrap());
+        let external_processes = Arc::new(ExternalProcessManager::new(
+            external_registry,
+            std::env::temp_dir().join("zeptort_test_agents"),
+            5_000,
+            None,
+        ));
         AppState {
             runtime: Arc::new(Mutex::new(SchedulerRuntime::with_durability_and_approval(
                 approval_store.clone(),
             ))),
             approval_store,
             managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+            external_processes,
             mcp_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mcp_events,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),

@@ -12,9 +12,20 @@ use tower::ServiceExt;
 
 use zeptort::daemon::config::DaemonConfig;
 use zeptort::daemon::server::{build_router, AppState};
+use zeptort::daemon::external_process::{ExternalProcessManager, ExternalProcessRegistry};
 use zeptort::daemon::state::ManagedAgentState;
 use zeptort::kernel::approval_store::ApprovalStore;
 use zeptort::kernel::runtime::SchedulerRuntime;
+
+fn make_test_external_processes() -> Arc<ExternalProcessManager> {
+    let registry = Arc::new(ExternalProcessRegistry::open(":memory:").unwrap());
+    Arc::new(ExternalProcessManager::new(
+        registry,
+        std::env::temp_dir().join("zeptort_test_agents"),
+        5_000,
+        None,
+    ))
+}
 
 fn setup_test_state() -> AppState {
     let (mcp_events, _) = tokio::sync::broadcast::channel(128);
@@ -22,6 +33,7 @@ fn setup_test_state() -> AppState {
         runtime: Arc::new(Mutex::new(SchedulerRuntime::new())),
         approval_store: ApprovalStore::new(),
         managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+        external_processes: make_test_external_processes(),
         mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
         mcp_events,
         mcp_event_seq: Arc::new(AtomicU64::new(1)),
@@ -39,6 +51,7 @@ fn setup_durable_test_state() -> AppState {
         ))),
         approval_store,
         managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+        external_processes: make_test_external_processes(),
         mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
         mcp_events,
         mcp_event_seq: Arc::new(AtomicU64::new(1)),

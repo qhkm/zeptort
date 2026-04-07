@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 
 use crate::core::message::Envelope;
 use crate::daemon::config::{AgentConfig, AgentType, DaemonConfig};
+use crate::daemon::external_process::ExternalProcessManager;
 use crate::daemon::factory::{build_behavior, validate_runtime_dependencies};
 use crate::daemon::mcp;
 use crate::daemon::state::{AgentSupervisionState, ManagedAgentState, SharedManagedAgentState};
@@ -65,6 +66,7 @@ pub struct AppState {
     pub runtime: SharedRuntime,
     pub approval_store: ApprovalStore,
     pub managed_state: SharedManagedAgentState,
+    pub external_processes: Arc<ExternalProcessManager>,
     pub mcp_sessions: Arc<Mutex<HashMap<String, McpSessionState>>>,
     pub mcp_events: tokio::sync::broadcast::Sender<mcp::McpEventFrame>,
     pub mcp_event_seq: Arc<AtomicU64>,
@@ -547,12 +549,24 @@ mod tests {
     use tempfile::NamedTempFile;
     use tower::ServiceExt;
 
+    fn make_test_external_processes() -> Arc<ExternalProcessManager> {
+        use crate::daemon::external_process::ExternalProcessRegistry;
+        let registry = Arc::new(ExternalProcessRegistry::open(":memory:").unwrap());
+        Arc::new(ExternalProcessManager::new(
+            registry,
+            std::env::temp_dir().join("zeptort_test_agents"),
+            5_000,
+            None,
+        ))
+    }
+
     fn make_state() -> AppState {
         let (mcp_events, _) = tokio::sync::broadcast::channel(128);
         AppState {
             runtime: Arc::new(Mutex::new(SchedulerRuntime::new())),
             approval_store: ApprovalStore::new(),
             managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+            external_processes: make_test_external_processes(),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_events,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),
@@ -570,6 +584,7 @@ mod tests {
             ))),
             approval_store,
             managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
+            external_processes: make_test_external_processes(),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_events,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),
