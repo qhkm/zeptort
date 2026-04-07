@@ -85,7 +85,9 @@ impl StepBehavior for FileAnalyzerBehavior {
                         if let Some(s) = o.as_str() {
                             Some(s.to_string())
                         } else {
-                            o.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+                            o.get("content")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
                         }
                     })
                     .unwrap_or_default();
@@ -153,7 +155,10 @@ mod tests {
             assert_eq!(messages[0]["role"], "system");
             assert_eq!(messages[1]["role"], "user");
             assert!(
-                messages[1]["content"].as_str().unwrap().contains("src/lib.rs"),
+                messages[1]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("src/lib.rs"),
                 "user message should include file name"
             );
         }

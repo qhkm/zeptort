@@ -10,16 +10,12 @@ use zeptort::{
         message::Envelope,
     },
     daemon::behaviors::triage::{
-        classifier::ClassifierBehavior,
-        coordinator::TriageCoordinator,
-        drafter::DrafterBehavior,
-        escalator::EscalatorBehavior,
-        reviewer::ReviewerBehavior,
+        classifier::ClassifierBehavior, coordinator::TriageCoordinator, drafter::DrafterBehavior,
+        escalator::EscalatorBehavior, reviewer::ReviewerBehavior,
     },
     error::Reason,
     kernel::{
-        approval_store::ApprovalStore,
-        process_table::ProcessRuntimeState,
+        approval_store::ApprovalStore, process_table::ProcessRuntimeState,
         runtime::SchedulerRuntime,
     },
     pid::Pid,
@@ -54,7 +50,13 @@ fn setup_triage_pipeline(rt: &mut SchedulerRuntime) -> TriagePids {
     });
     rt.send(Envelope::text(coord, setup.to_string()));
 
-    TriagePids { coord, classifier, drafter, reviewer, escalator }
+    TriagePids {
+        coord,
+        classifier,
+        drafter,
+        reviewer,
+        escalator,
+    }
 }
 
 /// Deliver a mock classification result to the classifier in WaitingEffect state.
@@ -119,7 +121,11 @@ fn test_critical_ticket_approved() {
     rt.tick();
 
     // Deliver LLM summary to escalator.
-    deliver_llm_result(&mut rt, pids.escalator, "Payment system double-charging customers. Immediate intervention needed.");
+    deliver_llm_result(
+        &mut rt,
+        pids.escalator,
+        "Payment system double-charging customers. Immediate intervention needed.",
+    );
     // Tick: escalator wakes, suspends on HumanApproval.
     rt.tick();
 
@@ -148,7 +154,11 @@ fn test_critical_ticket_approved() {
     rt.tick();
 
     // Deliver draft.
-    deliver_llm_result(&mut rt, pids.drafter, "Dear customer, we have identified the double-charge issue...");
+    deliver_llm_result(
+        &mut rt,
+        pids.drafter,
+        "Dear customer, we have identified the double-charge issue...",
+    );
     // Tick: drafter wakes, sends draft to coordinator.
     rt.tick();
     // Tick: coordinator receives draft, sends to reviewer.
@@ -157,7 +167,11 @@ fn test_critical_ticket_approved() {
     rt.tick();
 
     // Deliver review.
-    deliver_llm_result(&mut rt, pids.reviewer, "{\"approved\":true,\"feedback\":\"Response is thorough.\"}");
+    deliver_llm_result(
+        &mut rt,
+        pids.reviewer,
+        "{\"approved\":true,\"feedback\":\"Response is thorough.\"}",
+    );
     // Tick: reviewer wakes, sends review to coordinator.
     rt.tick();
     // Tick: coordinator receives review, completes (only 1 ticket).
@@ -209,7 +223,11 @@ fn test_critical_ticket_denied() {
     rt.tick();
 
     // Deliver LLM summary to escalator.
-    deliver_llm_result(&mut rt, pids.escalator, "Payment issue flagged as critical.");
+    deliver_llm_result(
+        &mut rt,
+        pids.escalator,
+        "Payment issue flagged as critical.",
+    );
     // Tick: escalator wakes, suspends on HumanApproval.
     rt.tick();
 

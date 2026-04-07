@@ -151,11 +151,10 @@ mod tests {
         let self_pid = Pid::from_raw(2);
         let mut ctx = TurnContext::new(self_pid);
 
-        let review = r#"{"approved":true,"feedback":"Response is clear, professional, and actionable."}"#;
-        let effect_result = EffectResult::success(
-            EffectId::new(),
-            serde_json::json!({ "content": review }),
-        );
+        let review =
+            r#"{"approved":true,"feedback":"Response is clear, professional, and actionable."}"#;
+        let effect_result =
+            EffectResult::success(EffectId::new(), serde_json::json!({ "content": review }));
         let msg = Envelope::effect_result(self_pid, effect_result);
 
         let result = reviewer.handle(msg, &mut ctx);

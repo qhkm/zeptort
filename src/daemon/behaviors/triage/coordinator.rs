@@ -109,10 +109,7 @@ impl TriageCoordinator {
     fn advance_ticket(&mut self, ctx: &mut TurnContext) {
         self.current_ticket += 1;
         if self.current_ticket < self.tickets.len() {
-            ctx.send_text(
-                self.classifier_pid,
-                &self.tickets[self.current_ticket],
-            );
+            ctx.send_text(self.classifier_pid, &self.tickets[self.current_ticket]);
             self.state = TriageState::Classifying;
         } else {
             self.state = TriageState::Done;
@@ -132,24 +129,16 @@ impl StepBehavior for TriageCoordinator {
                     // Try to parse as setup JSON.
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(text) {
                         if val.get("type").and_then(|t| t.as_str()) == Some("setup") {
-                            if let Some(pid) =
-                                val.get("classifier_pid").and_then(|v| v.as_u64())
-                            {
+                            if let Some(pid) = val.get("classifier_pid").and_then(|v| v.as_u64()) {
                                 self.classifier_pid = Pid::from_raw(pid);
                             }
-                            if let Some(pid) =
-                                val.get("drafter_pid").and_then(|v| v.as_u64())
-                            {
+                            if let Some(pid) = val.get("drafter_pid").and_then(|v| v.as_u64()) {
                                 self.drafter_pid = Pid::from_raw(pid);
                             }
-                            if let Some(pid) =
-                                val.get("reviewer_pid").and_then(|v| v.as_u64())
-                            {
+                            if let Some(pid) = val.get("reviewer_pid").and_then(|v| v.as_u64()) {
                                 self.reviewer_pid = Pid::from_raw(pid);
                             }
-                            if let Some(pid) =
-                                val.get("escalator_pid").and_then(|v| v.as_u64())
-                            {
+                            if let Some(pid) = val.get("escalator_pid").and_then(|v| v.as_u64()) {
                                 self.escalator_pid = Pid::from_raw(pid);
                             }
                             return StepResult::Continue;
@@ -157,16 +146,11 @@ impl StepBehavior for TriageCoordinator {
                     }
 
                     // Try to parse as JSON array of ticket strings.
-                    if let Ok(arr) =
-                        serde_json::from_str::<Vec<String>>(text)
-                    {
+                    if let Ok(arr) = serde_json::from_str::<Vec<String>>(text) {
                         if !arr.is_empty() {
                             self.tickets = arr;
                             self.current_ticket = 0;
-                            ctx.send_text(
-                                self.classifier_pid,
-                                &self.tickets[0],
-                            );
+                            ctx.send_text(self.classifier_pid, &self.tickets[0]);
                             self.state = TriageState::Classifying;
                         }
                     }
@@ -239,10 +223,7 @@ impl StepBehavior for TriageCoordinator {
                         "ticket": self.tickets[self.current_ticket],
                         "review": text,
                     });
-                    tracing::info!(
-                        "ticket {} review complete",
-                        self.current_ticket
-                    );
+                    tracing::info!("ticket {} review complete", self.current_ticket);
                     self.results.push(result);
 
                     // Advance to next ticket.
@@ -282,10 +263,7 @@ impl StepBehavior for TriageCoordinator {
                             "ticket": self.tickets[self.current_ticket],
                             "escalation": "denied",
                         });
-                        tracing::info!(
-                            "ticket {} escalation denied",
-                            self.current_ticket
-                        );
+                        tracing::info!("ticket {} escalation denied", self.current_ticket);
                         self.results.push(result);
                         self.advance_ticket(ctx);
                         if self.state == TriageState::Done {
@@ -315,8 +293,7 @@ impl StepBehavior for TriageCoordinator {
     }
 
     fn restore(&mut self, state: &[u8]) -> Result<(), String> {
-        let val: serde_json::Value =
-            serde_json::from_slice(state).map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_slice(state).map_err(|e| e.to_string())?;
         if let Some(arr) = val.get("tickets").and_then(|v| v.as_array()) {
             self.tickets = arr
                 .iter()
@@ -326,10 +303,7 @@ impl StepBehavior for TriageCoordinator {
         if let Some(n) = val.get("current_ticket").and_then(|v| v.as_u64()) {
             self.current_ticket = n as usize;
         }
-        if let Some(s) = val
-            .get("current_classification")
-            .and_then(|v| v.as_str())
-        {
+        if let Some(s) = val.get("current_classification").and_then(|v| v.as_str()) {
             self.current_classification = s.to_string();
         }
         if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
@@ -399,8 +373,7 @@ mod tests {
         assert_eq!(coord.state, TriageState::Init);
 
         // Send tickets JSON array.
-        let tickets_json =
-            serde_json::json!(["ticket-A", "ticket-B", "ticket-C"]).to_string();
+        let tickets_json = serde_json::json!(["ticket-A", "ticket-B", "ticket-C"]).to_string();
         let msg = Envelope::text(self_pid, &tickets_json);
         let result = coord.handle(msg, &mut ctx);
         assert!(
@@ -418,8 +391,7 @@ mod tests {
         match &intents[0] {
             TurnIntent::SendMessage(env) => {
                 assert_eq!(env.to, Pid::from_raw(CLASSIFIER_PID));
-                if let EnvelopePayload::User(Payload::Text(text)) = &env.payload
-                {
+                if let EnvelopePayload::User(Payload::Text(text)) = &env.payload {
                     assert_eq!(text, "ticket-A");
                 } else {
                     panic!("expected text payload");
@@ -433,8 +405,7 @@ mod tests {
     fn test_coordinator_routes_low_to_drafter() {
         let mut coord = make_coordinator();
         coord.state = TriageState::Classifying;
-        coord.tickets =
-            vec!["ticket-A".to_string(), "ticket-B".to_string()];
+        coord.tickets = vec!["ticket-A".to_string(), "ticket-B".to_string()];
         coord.current_ticket = 0;
 
         let self_pid = Pid::from_raw(1);
@@ -442,8 +413,7 @@ mod tests {
 
         // Classifier returns low urgency.
         let classification =
-            serde_json::json!({"urgency": "low", "category": "billing"})
-                .to_string();
+            serde_json::json!({"urgency": "low", "category": "billing"}).to_string();
         let msg = Envelope::text(self_pid, &classification);
         let result = coord.handle(msg, &mut ctx);
 
@@ -469,8 +439,7 @@ mod tests {
     fn test_coordinator_routes_critical_to_escalator() {
         let mut coord = make_coordinator();
         coord.state = TriageState::Classifying;
-        coord.tickets =
-            vec!["ticket-A".to_string(), "ticket-B".to_string()];
+        coord.tickets = vec!["ticket-A".to_string(), "ticket-B".to_string()];
         coord.current_ticket = 0;
 
         let self_pid = Pid::from_raw(1);
@@ -478,8 +447,7 @@ mod tests {
 
         // Classifier returns critical urgency.
         let classification =
-            serde_json::json!({"urgency": "critical", "category": "outage"})
-                .to_string();
+            serde_json::json!({"urgency": "critical", "category": "outage"}).to_string();
         let msg = Envelope::text(self_pid, &classification);
         let result = coord.handle(msg, &mut ctx);
 
@@ -504,10 +472,7 @@ mod tests {
     #[test]
     fn test_coordinator_handles_draft_and_review() {
         let mut coord = make_coordinator();
-        coord.tickets = vec![
-            "ticket-A".to_string(),
-            "ticket-B".to_string(),
-        ];
+        coord.tickets = vec!["ticket-A".to_string(), "ticket-B".to_string()];
         coord.current_ticket = 0;
 
         let self_pid = Pid::from_raw(1);
@@ -535,10 +500,8 @@ mod tests {
         }
 
         // -- Reviewing phase --
-        let review_msg = Envelope::text(
-            self_pid,
-            r#"{"approved": true, "feedback": "looks good"}"#,
-        );
+        let review_msg =
+            Envelope::text(self_pid, r#"{"approved": true, "feedback": "looks good"}"#);
         let result = coord.handle(review_msg, &mut ctx);
         assert!(
             matches!(result, StepResult::Continue),
@@ -556,8 +519,7 @@ mod tests {
         match &intents[0] {
             TurnIntent::SendMessage(env) => {
                 assert_eq!(env.to, Pid::from_raw(CLASSIFIER_PID));
-                if let EnvelopePayload::User(Payload::Text(text)) = &env.payload
-                {
+                if let EnvelopePayload::User(Payload::Text(text)) = &env.payload {
                     assert_eq!(text, "ticket-B");
                 } else {
                     panic!("expected text payload");
@@ -570,14 +532,10 @@ mod tests {
     #[test]
     fn test_coordinator_handles_escalation_denied() {
         let mut coord = make_coordinator();
-        coord.tickets = vec![
-            "ticket-A".to_string(),
-            "ticket-B".to_string(),
-        ];
+        coord.tickets = vec!["ticket-A".to_string(), "ticket-B".to_string()];
         coord.current_ticket = 0;
         coord.state = TriageState::Escalating;
-        coord.current_classification =
-            r#"{"urgency":"critical"}"#.to_string();
+        coord.current_classification = r#"{"urgency":"critical"}"#.to_string();
 
         let self_pid = Pid::from_raw(1);
         let mut ctx = TurnContext::new(self_pid);
@@ -608,8 +566,7 @@ mod tests {
         match &intents[0] {
             TurnIntent::SendMessage(env) => {
                 assert_eq!(env.to, Pid::from_raw(CLASSIFIER_PID));
-                if let EnvelopePayload::User(Payload::Text(text)) = &env.payload
-                {
+                if let EnvelopePayload::User(Payload::Text(text)) = &env.payload {
                     assert_eq!(text, "ticket-B");
                 } else {
                     panic!("expected text payload");

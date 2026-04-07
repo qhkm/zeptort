@@ -72,7 +72,9 @@ impl StepBehavior for SynthesizerBehavior {
                         if let Some(s) = o.as_str() {
                             Some(s.to_string())
                         } else {
-                            o.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+                            o.get("content")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
                         }
                     })
                     .unwrap_or_default();

@@ -72,7 +72,9 @@ impl StepBehavior for PatternDetectorBehavior {
                         if let Some(s) = o.as_str() {
                             Some(s.to_string())
                         } else {
-                            o.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+                            o.get("content")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
                         }
                     })
                     .unwrap_or_default();
@@ -136,7 +138,10 @@ mod tests {
             assert_eq!(messages.len(), 2);
             assert_eq!(messages[0]["role"], "system");
             assert!(
-                messages[0]["content"].as_str().unwrap().contains("architectural patterns"),
+                messages[0]["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("architectural patterns"),
                 "system prompt should mention architectural patterns"
             );
         }
@@ -173,7 +178,10 @@ mod tests {
             TurnIntent::SendMessage(env) => {
                 assert_eq!(env.to, coordinator);
                 if let EnvelopePayload::User(Payload::Text(text)) = &env.payload {
-                    assert_eq!(text, "Actor model with message passing; errors via RtResult.");
+                    assert_eq!(
+                        text,
+                        "Actor model with message passing; errors via RtResult."
+                    );
                 } else {
                     panic!("expected User(Text), got {:?}", env.payload);
                 }

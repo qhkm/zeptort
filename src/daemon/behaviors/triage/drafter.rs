@@ -151,10 +151,8 @@ mod tests {
         let mut ctx = TurnContext::new(self_pid);
 
         let draft = "Thank you for reaching out. I understand you're having trouble resetting your password. Please follow these steps...";
-        let effect_result = EffectResult::success(
-            EffectId::new(),
-            serde_json::json!({ "content": draft }),
-        );
+        let effect_result =
+            EffectResult::success(EffectId::new(), serde_json::json!({ "content": draft }));
         let msg = Envelope::effect_result(self_pid, effect_result);
 
         let result = drafter.handle(msg, &mut ctx);

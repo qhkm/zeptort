@@ -237,11 +237,14 @@ impl Journal {
 
     /// Fetch the last `entry_hash` from the journal (globally, for chain continuity).
     fn last_entry_hash(&self) -> SqlResult<Option<Vec<u8>>> {
-        let result: Option<Vec<u8>> = self.conn.query_row(
-            "SELECT entry_hash FROM journal ORDER BY id DESC LIMIT 1",
-            [],
-            |row| row.get(0),
-        ).ok();
+        let result: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT entry_hash FROM journal ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
         Ok(result)
     }
 
@@ -251,11 +254,9 @@ impl Journal {
             let prev_hash = self.last_entry_hash()?;
             // We need to get the created_at timestamp before inserting so we can compute
             // the hash deterministically. Use SQLite's datetime('now') via a query.
-            let created_at: String = self.conn.query_row(
-                "SELECT datetime('now')",
-                [],
-                |row| row.get(0),
-            )?;
+            let created_at: String = self
+                .conn
+                .query_row("SELECT datetime('now')", [], |row| row.get(0))?;
             let hash = compute_hash(prev_hash.as_deref(), entry, &created_at);
             self.conn.execute(
                 "INSERT INTO journal (pid, entry_type, payload, created_at, prev_hash, entry_hash, hash_version) \
@@ -290,18 +291,17 @@ impl Journal {
 
         if self.hash_chain_enabled {
             // Fetch the last hash before the batch starts
-            let mut prev_hash: Option<Vec<u8>> = tx.query_row(
-                "SELECT entry_hash FROM journal ORDER BY id DESC LIMIT 1",
-                [],
-                |row| row.get(0),
-            ).ok();
-
-            for entry in entries {
-                let created_at: String = tx.query_row(
-                    "SELECT datetime('now')",
+            let mut prev_hash: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT entry_hash FROM journal ORDER BY id DESC LIMIT 1",
                     [],
                     |row| row.get(0),
-                )?;
+                )
+                .ok();
+
+            for entry in entries {
+                let created_at: String =
+                    tx.query_row("SELECT datetime('now')", [], |row| row.get(0))?;
                 let hash = compute_hash(prev_hash.as_deref(), entry, &created_at);
                 tx.execute(
                     "INSERT INTO journal (pid, entry_type, payload, created_at, prev_hash, entry_hash, hash_version) \
@@ -414,9 +414,9 @@ impl Journal {
         )?;
 
         // Backfill hashes for all existing rows in order
-        let mut read_stmt = self.conn.prepare(
-            "SELECT id, pid, entry_type, payload, created_at FROM journal ORDER BY id",
-        )?;
+        let mut read_stmt = self
+            .conn
+            .prepare("SELECT id, pid, entry_type, payload, created_at FROM journal ORDER BY id")?;
         let rows: Vec<(i64, i64, String, Option<Vec<u8>>, String)> = read_stmt
             .query_map([], |row| {
                 Ok((
@@ -482,8 +482,7 @@ impl Journal {
             let pid_raw: i64 = row.get(1).map_err(|e| format!("get pid: {e}"))?;
             let entry_type_str: String = row.get(2).map_err(|e| format!("get type: {e}"))?;
             let payload: Option<Vec<u8>> = row.get(3).map_err(|e| format!("get payload: {e}"))?;
-            let created_at: String =
-                row.get(4).map_err(|e| format!("get created_at: {e}"))?;
+            let created_at: String = row.get(4).map_err(|e| format!("get created_at: {e}"))?;
             let stored_hash: Vec<u8> = row.get(6).map_err(|e| format!("get hash: {e}"))?;
 
             // Skip zero-hash entries (written without hash chaining)
@@ -558,8 +557,7 @@ pub fn verify_on_connection(conn: &Connection) -> Result<VerifyReport, String> {
         let pid_raw: i64 = row.get(1).map_err(|e| format!("get pid: {e}"))?;
         let entry_type_str: String = row.get(2).map_err(|e| format!("get type: {e}"))?;
         let payload: Option<Vec<u8>> = row.get(3).map_err(|e| format!("get payload: {e}"))?;
-        let created_at: String =
-            row.get(4).map_err(|e| format!("get created_at: {e}"))?;
+        let created_at: String = row.get(4).map_err(|e| format!("get created_at: {e}"))?;
         let stored_hash: Vec<u8> = row.get(6).map_err(|e| format!("get hash: {e}"))?;
 
         // Skip zero-hash entries (written without hash chaining)
@@ -805,18 +803,10 @@ mod tests {
         let journal = Journal::open_in_memory_with_hash_chain().unwrap();
         let pid = Pid::from_raw(1);
         journal
-            .append(&JournalEntry::new(
-                pid,
-                JournalEntryType::TurnStarted,
-                None,
-            ))
+            .append(&JournalEntry::new(pid, JournalEntryType::TurnStarted, None))
             .unwrap();
         journal
-            .append(&JournalEntry::new(
-                pid,
-                JournalEntryType::MessageSent,
-                None,
-            ))
+            .append(&JournalEntry::new(pid, JournalEntryType::MessageSent, None))
             .unwrap();
 
         // Verify hashes are non-zero and chained
@@ -845,11 +835,7 @@ mod tests {
         let pid = Pid::from_raw(1);
         for _ in 0..5 {
             journal
-                .append(&JournalEntry::new(
-                    pid,
-                    JournalEntryType::TurnStarted,
-                    None,
-                ))
+                .append(&JournalEntry::new(pid, JournalEntryType::TurnStarted, None))
                 .unwrap();
         }
         let deleted = journal.truncate_before(pid, 3).unwrap();
@@ -899,11 +885,7 @@ mod tests {
         let journal = Journal::open_in_memory().unwrap();
         let pid = Pid::from_raw(1);
         journal
-            .append(&JournalEntry::new(
-                pid,
-                JournalEntryType::TurnStarted,
-                None,
-            ))
+            .append(&JournalEntry::new(pid, JournalEntryType::TurnStarted, None))
             .unwrap();
 
         let mut stmt = journal
@@ -991,11 +973,7 @@ mod tests {
         // Should still work fine
         let pid = Pid::from_raw(1);
         journal
-            .append(&JournalEntry::new(
-                pid,
-                JournalEntryType::TurnStarted,
-                None,
-            ))
+            .append(&JournalEntry::new(pid, JournalEntryType::TurnStarted, None))
             .unwrap();
         assert_eq!(journal.count(pid).unwrap(), 1);
     }
@@ -1031,18 +1009,10 @@ mod tests {
         let journal = Journal::open_in_memory_with_hash_chain().unwrap();
         let pid = Pid::from_raw(1);
         journal
-            .append(&JournalEntry::new(
-                pid,
-                JournalEntryType::TurnStarted,
-                None,
-            ))
+            .append(&JournalEntry::new(pid, JournalEntryType::TurnStarted, None))
             .unwrap();
         journal
-            .append(&JournalEntry::new(
-                pid,
-                JournalEntryType::MessageSent,
-                None,
-            ))
+            .append(&JournalEntry::new(pid, JournalEntryType::MessageSent, None))
             .unwrap();
         let report = journal.verify().unwrap();
         assert!(report.chain_intact);
@@ -1081,11 +1051,7 @@ mod tests {
         let pid = Pid::from_raw(1);
         for _ in 0..3 {
             journal
-                .append(&JournalEntry::new(
-                    pid,
-                    JournalEntryType::TurnStarted,
-                    None,
-                ))
+                .append(&JournalEntry::new(pid, JournalEntryType::TurnStarted, None))
                 .unwrap();
         }
 

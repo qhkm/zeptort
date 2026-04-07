@@ -150,7 +150,8 @@ mod tests {
         let self_pid = Pid::from_raw(2);
         let mut ctx = TurnContext::new(self_pid);
 
-        let classification = r#"{"urgency":"high","category":"bug","summary":"App crashes on login"}"#;
+        let classification =
+            r#"{"urgency":"high","category":"bug","summary":"App crashes on login"}"#;
         let effect_result = EffectResult::success(
             EffectId::new(),
             serde_json::json!({ "content": classification }),

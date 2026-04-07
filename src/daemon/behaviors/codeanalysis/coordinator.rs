@@ -77,8 +77,7 @@ impl StepBehavior for AnalysisCoordinator {
                             }
 
                             // Extract synthesizer_pid.
-                            if let Some(pid) = val.get("synthesizer_pid").and_then(|v| v.as_u64())
-                            {
+                            if let Some(pid) = val.get("synthesizer_pid").and_then(|v| v.as_u64()) {
                                 self.synthesizer_pid = Pid::from_raw(pid);
                             }
 
@@ -175,10 +174,7 @@ impl StepBehavior for AnalysisCoordinator {
 
             AnalysisState::WaitingReport => match &msg.payload {
                 EnvelopePayload::User(Payload::Text(text)) => {
-                    tracing::info!(
-                        "coordinator received final report ({} bytes)",
-                        text.len()
-                    );
+                    tracing::info!("coordinator received final report ({} bytes)", text.len());
                     self.state = AnalysisState::Done;
                     StepResult::Done(Reason::Normal)
                 }
@@ -202,8 +198,7 @@ impl StepBehavior for AnalysisCoordinator {
     }
 
     fn restore(&mut self, state: &[u8]) -> Result<(), String> {
-        let val: serde_json::Value =
-            serde_json::from_slice(state).map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_slice(state).map_err(|e| e.to_string())?;
         if let Some(arr) = val.get("summaries").and_then(|v| v.as_array()) {
             self.summaries = arr
                 .iter()
@@ -245,9 +240,7 @@ mod tests {
     ) -> String {
         let file_objs: Vec<serde_json::Value> = files
             .iter()
-            .map(|(name, content)| {
-                serde_json::json!({ "name": name, "content": content })
-            })
+            .map(|(name, content)| serde_json::json!({ "name": name, "content": content }))
             .collect();
         serde_json::json!({
             "type": "setup",
@@ -408,8 +401,8 @@ mod tests {
         let self_pid = Pid::from_raw(1);
         let mut ctx = TurnContext::new(self_pid);
 
-        let msg = Envelope::text(self_pid, "Final architecture report: ...")
-            .with_from(Pid::from_raw(30));
+        let msg =
+            Envelope::text(self_pid, "Final architecture report: ...").with_from(Pid::from_raw(30));
         let result = coord.handle(msg, &mut ctx);
 
         assert!(

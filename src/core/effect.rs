@@ -404,7 +404,10 @@ mod tests {
         assert_eq!(EffectKind::DbWrite.policy_key(), "DbWrite");
         assert_eq!(EffectKind::CliExec.policy_key(), "CliExec");
         assert_eq!(EffectKind::SandboxExec.policy_key(), "SandboxExec");
-        assert_eq!(EffectKind::BrowserAutomation.policy_key(), "BrowserAutomation");
+        assert_eq!(
+            EffectKind::BrowserAutomation.policy_key(),
+            "BrowserAutomation"
+        );
         assert_eq!(EffectKind::PublishEvent.policy_key(), "PublishEvent");
         assert_eq!(EffectKind::HumanApproval.policy_key(), "HumanApproval");
         assert_eq!(EffectKind::HumanInput.policy_key(), "HumanInput");

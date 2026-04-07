@@ -11,18 +11,11 @@
 use zeptort::{
     core::message::Envelope,
     daemon::behaviors::triage::{
-        classifier::ClassifierBehavior,
-        coordinator::TriageCoordinator,
-        drafter::DrafterBehavior,
-        escalator::EscalatorBehavior,
-        reviewer::ReviewerBehavior,
+        classifier::ClassifierBehavior, coordinator::TriageCoordinator, drafter::DrafterBehavior,
+        escalator::EscalatorBehavior, reviewer::ReviewerBehavior,
     },
     effects::config::ProviderConfig,
-    kernel::{
-        approval_store::ApprovalStore,
-        event_bus::RuntimeEvent,
-        runtime::SchedulerRuntime,
-    },
+    kernel::{approval_store::ApprovalStore, event_bus::RuntimeEvent, runtime::SchedulerRuntime},
 };
 
 /// Phase 1 end-to-end test that sends 10 real support tickets through the
@@ -36,8 +29,8 @@ use zeptort::{
 #[test]
 #[ignore]
 fn test_triage_pipeline_end_to_end() {
-    let openai_key = std::env::var("OPENAI_API_KEY")
-        .expect("OPENAI_API_KEY must be set to run this test");
+    let openai_key =
+        std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY must be set to run this test");
 
     let config = ProviderConfig {
         anthropic_api_key: None,
@@ -100,11 +93,19 @@ fn test_triage_pipeline_end_to_end() {
                 RuntimeEvent::EffectDispatched { pid, kind, .. } => {
                     eprintln!("[tick {tick_n}] effect dispatched: pid={pid} kind={kind:?}");
                 }
-                RuntimeEvent::EffectCompleted { pid, kind, status, .. } => {
-                    eprintln!("[tick {tick_n}] effect completed: pid={pid} kind={kind:?} status={status}");
+                RuntimeEvent::EffectCompleted {
+                    pid, kind, status, ..
+                } => {
+                    eprintln!(
+                        "[tick {tick_n}] effect completed: pid={pid} kind={kind:?} status={status}"
+                    );
                 }
-                RuntimeEvent::EffectBlocked { pid, kind, reason, .. } => {
-                    eprintln!("[tick {tick_n}] effect BLOCKED: pid={pid} kind={kind:?} reason={reason}");
+                RuntimeEvent::EffectBlocked {
+                    pid, kind, reason, ..
+                } => {
+                    eprintln!(
+                        "[tick {tick_n}] effect BLOCKED: pid={pid} kind={kind:?} reason={reason}"
+                    );
                 }
                 RuntimeEvent::ProcessExited { pid, reason } => {
                     eprintln!("[tick {tick_n}] process exited: pid={pid} reason={reason:?}");

@@ -11,15 +11,10 @@ use zeptort::{
         message::Envelope,
     },
     daemon::behaviors::research::{
-        aggregator::AggregatorBehavior,
-        coordinator::CoordinatorBehavior,
-        worker::WorkerBehavior,
+        aggregator::AggregatorBehavior, coordinator::CoordinatorBehavior, worker::WorkerBehavior,
     },
     error::Reason,
-    kernel::{
-        process_table::ProcessRuntimeState,
-        runtime::SchedulerRuntime,
-    },
+    kernel::{process_table::ProcessRuntimeState, runtime::SchedulerRuntime},
     pid::Pid,
 };
 
@@ -115,7 +110,10 @@ fn test_worker_crash_coordinator_continues() {
     // Tick: coordinator processes setup + topic, suspends on decomposition LLM call.
     rt.tick();
     assert!(
-        matches!(rt.process_state(coord), Some(ProcessRuntimeState::WaitingEffect(_))),
+        matches!(
+            rt.process_state(coord),
+            Some(ProcessRuntimeState::WaitingEffect(_))
+        ),
         "coordinator should be waiting for decomposition effect"
     );
 
@@ -127,7 +125,10 @@ fn test_worker_crash_coordinator_continues() {
     // Verify all 4 workers are in WaitingEffect state.
     for (i, &wpid) in workers.iter().enumerate() {
         assert!(
-            matches!(rt.process_state(wpid), Some(ProcessRuntimeState::WaitingEffect(_))),
+            matches!(
+                rt.process_state(wpid),
+                Some(ProcessRuntimeState::WaitingEffect(_))
+            ),
             "worker {} should be in WaitingEffect, got {:?}",
             i,
             rt.process_state(wpid)
@@ -143,7 +144,10 @@ fn test_worker_crash_coordinator_continues() {
     // workers 0-2 would have sent. This avoids triggering Normal-exit
     // ExitLinked signals that would race with the text results.
     for i in 0..3 {
-        rt.send(Envelope::text(coord, format!("Research result for subtopic {}", i)));
+        rt.send(Envelope::text(
+            coord,
+            format!("Research result for subtopic {}", i),
+        ));
     }
     rt.tick(); // coordinator processes all 3 text results (results_collected=3 >= workers_expected=3)
 
@@ -255,11 +259,8 @@ fn test_coordinator_kill_and_recovery() {
     // Build a restored coordinator with 2 pre-loaded results and
     // workers_expected=2 (for the remaining 2 workers).
     // We use a fresh aggregator since the old one is still alive.
-    let mut restored_behavior = CoordinatorBehavior::new(
-        vec![workers[2], workers[3]],
-        agg,
-        "anthropic",
-    );
+    let mut restored_behavior =
+        CoordinatorBehavior::new(vec![workers[2], workers[3]], agg, "anthropic");
     let snapshot = serde_json::json!({
         "results": ["Result from worker 0", "Result from worker 1"],
         "results_collected": 2,
@@ -276,7 +277,7 @@ fn test_coordinator_kill_and_recovery() {
     rt.send(Envelope::text(new_coord, "Result from worker 2"));
     rt.send(Envelope::text(new_coord, "Result from worker 3"));
     rt.tick(); // coordinator processes results (results_collected=4 >= workers_expected=2)
-    // Coordinator transitions to Aggregating, sends sections to aggregator.
+               // Coordinator transitions to Aggregating, sends sections to aggregator.
     rt.tick(); // aggregator receives sections
     rt.tick(); // aggregator suspends on LLM call
 
@@ -352,7 +353,10 @@ fn test_provider_timeout_retry() {
         "coordinator should still be alive after one worker timeout"
     );
     assert!(
-        !matches!(coord_state, Some(ProcessRuntimeState::Done | ProcessRuntimeState::Failed)),
+        !matches!(
+            coord_state,
+            Some(ProcessRuntimeState::Done | ProcessRuntimeState::Failed)
+        ),
         "coordinator should not be done/failed, got {:?}",
         coord_state
     );
@@ -372,7 +376,10 @@ fn test_malformed_json_fallback_in_integration() {
     rt.tick(); // coordinator suspends on decomposition LLM call
 
     assert!(
-        matches!(rt.process_state(coord), Some(ProcessRuntimeState::WaitingEffect(_))),
+        matches!(
+            rt.process_state(coord),
+            Some(ProcessRuntimeState::WaitingEffect(_))
+        ),
         "coordinator should be waiting for decomposition"
     );
 

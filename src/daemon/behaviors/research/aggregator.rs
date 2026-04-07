@@ -78,7 +78,9 @@ impl StepBehavior for AggregatorBehavior {
                         if let Some(s) = o.as_str() {
                             Some(s.to_string())
                         } else {
-                            o.get("content").and_then(|v| v.as_str()).map(|s| s.to_string())
+                            o.get("content")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string())
                         }
                     })
                     .unwrap_or_default();
@@ -143,7 +145,10 @@ mod tests {
             let input = &req.input;
             assert_eq!(input["provider"], "anthropic"); // test uses anthropic provider
             assert_eq!(input["model"], "claude-sonnet-4-20250514"); // anthropic → claude model
-            assert!(input["system"].as_str().is_some(), "system prompt should be present");
+            assert!(
+                input["system"].as_str().is_some(),
+                "system prompt should be present"
+            );
             let messages = input["messages"].as_array().unwrap();
             assert_eq!(messages.len(), 1);
             assert_eq!(messages[0]["role"], "user");

@@ -180,10 +180,8 @@ impl<'a> RecoveryCoordinator<'a> {
 
                             let effect_result = effect_result.unwrap_or_else(|| {
                                 // Fallback: construct a failure result from effect_id and reason
-                                let eid = val
-                                    .get("effect_id")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0);
+                                let eid =
+                                    val.get("effect_id").and_then(|v| v.as_u64()).unwrap_or(0);
                                 let reason = val
                                     .get("reason")
                                     .and_then(|v| v.as_str())

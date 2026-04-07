@@ -11,15 +11,10 @@
 use zeptort::{
     core::message::Envelope,
     daemon::behaviors::research::{
-        aggregator::AggregatorBehavior,
-        coordinator::CoordinatorBehavior,
-        worker::WorkerBehavior,
+        aggregator::AggregatorBehavior, coordinator::CoordinatorBehavior, worker::WorkerBehavior,
     },
     effects::config::ProviderConfig,
-    kernel::{
-        event_bus::RuntimeEvent,
-        runtime::SchedulerRuntime,
-    },
+    kernel::{event_bus::RuntimeEvent, runtime::SchedulerRuntime},
     pid::Pid,
 };
 
@@ -33,10 +28,10 @@ use zeptort::{
 #[test]
 #[ignore]
 fn test_research_pipeline_end_to_end() {
-    let anthropic_key = std::env::var("ANTHROPIC_API_KEY")
-        .expect("ANTHROPIC_API_KEY must be set to run this test");
-    let openai_key = std::env::var("OPENAI_API_KEY")
-        .expect("OPENAI_API_KEY must be set to run this test");
+    let anthropic_key =
+        std::env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY must be set to run this test");
+    let openai_key =
+        std::env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY must be set to run this test");
 
     let config = ProviderConfig {
         anthropic_api_key: Some(anthropic_key),
@@ -103,11 +98,19 @@ fn test_research_pipeline_end_to_end() {
                 RuntimeEvent::EffectDispatched { pid, kind, .. } => {
                     eprintln!("[tick {tick_n}] effect dispatched: pid={pid} kind={kind:?}");
                 }
-                RuntimeEvent::EffectCompleted { pid, kind, status, .. } => {
-                    eprintln!("[tick {tick_n}] effect completed: pid={pid} kind={kind:?} status={status}");
+                RuntimeEvent::EffectCompleted {
+                    pid, kind, status, ..
+                } => {
+                    eprintln!(
+                        "[tick {tick_n}] effect completed: pid={pid} kind={kind:?} status={status}"
+                    );
                 }
-                RuntimeEvent::EffectBlocked { pid, kind, reason, .. } => {
-                    eprintln!("[tick {tick_n}] effect BLOCKED: pid={pid} kind={kind:?} reason={reason}");
+                RuntimeEvent::EffectBlocked {
+                    pid, kind, reason, ..
+                } => {
+                    eprintln!(
+                        "[tick {tick_n}] effect BLOCKED: pid={pid} kind={kind:?} reason={reason}"
+                    );
                 }
                 _ => {}
             }
@@ -118,7 +121,10 @@ fn test_research_pipeline_end_to_end() {
             eprintln!("[tick {tick_n}] process {pid} completed: {reason:?}");
             if *pid == coord {
                 let elapsed = start.elapsed();
-                eprintln!("\n=== Research pipeline completed at tick {tick_n} ({:.1}s) ===", elapsed.as_secs_f64());
+                eprintln!(
+                    "\n=== Research pipeline completed at tick {tick_n} ({:.1}s) ===",
+                    elapsed.as_secs_f64()
+                );
                 coordinator_done = true;
                 assert!(
                     matches!(reason, zeptort::error::Reason::Normal),
@@ -132,7 +138,10 @@ fn test_research_pipeline_end_to_end() {
         }
 
         if tick_n > 0 && tick_n % 50 == 0 {
-            eprintln!("[tick {tick_n}] heartbeat: {:.1}s elapsed", start.elapsed().as_secs_f64());
+            eprintln!(
+                "[tick {tick_n}] heartbeat: {:.1}s elapsed",
+                start.elapsed().as_secs_f64()
+            );
         }
     }
 

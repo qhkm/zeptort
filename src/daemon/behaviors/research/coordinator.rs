@@ -33,11 +33,7 @@ pub struct CoordinatorBehavior {
 }
 
 impl CoordinatorBehavior {
-    pub fn new(
-        worker_pids: Vec<Pid>,
-        aggregator_pid: Pid,
-        provider: impl Into<String>,
-    ) -> Self {
+    pub fn new(worker_pids: Vec<Pid>, aggregator_pid: Pid, provider: impl Into<String>) -> Self {
         let workers_expected = worker_pids.len();
         Self {
             worker_pids,
@@ -86,7 +82,9 @@ impl CoordinatorBehavior {
         }
 
         // Try parsing as a JSON Value array (handles mixed types).
-        if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(content) {
+        if let Ok(serde_json::Value::Array(arr)) =
+            serde_json::from_str::<serde_json::Value>(content)
+        {
             let strings: Vec<String> = arr
                 .iter()
                 .filter_map(|v| v.as_str().map(|s| s.to_string()))
@@ -274,8 +272,7 @@ impl StepBehavior for CoordinatorBehavior {
     }
 
     fn restore(&mut self, state: &[u8]) -> Result<(), String> {
-        let val: serde_json::Value =
-            serde_json::from_slice(state).map_err(|e| e.to_string())?;
+        let val: serde_json::Value = serde_json::from_slice(state).map_err(|e| e.to_string())?;
         if let Some(arr) = val.get("results").and_then(|v| v.as_array()) {
             self.results = arr
                 .iter()
@@ -413,8 +410,8 @@ mod tests {
         // Send 4 worker results.
         for i in 0u64..4 {
             let worker_pid = Pid::from_raw(10 + i);
-            let msg = Envelope::text(self_pid, format!("Result from worker {}", i))
-                .with_from(worker_pid);
+            let msg =
+                Envelope::text(self_pid, format!("Result from worker {}", i)).with_from(worker_pid);
             let result = coord.handle(msg, &mut ctx);
             assert!(
                 matches!(result, StepResult::Continue),
@@ -429,7 +426,10 @@ mod tests {
         assert_eq!(coord.results.len(), 4);
 
         // Should have emitted at least 1 intent (send to aggregator).
-        assert!(ctx.intent_count() > 0, "expected intents for aggregator send");
+        assert!(
+            ctx.intent_count() > 0,
+            "expected intents for aggregator send"
+        );
     }
 
     #[test]

@@ -190,7 +190,10 @@ mod tests {
 
         let self_pid = Pid::from_raw(1);
         let mut ctx = TurnContext::new(self_pid);
-        let msg = Envelope::text(self_pid, "Production database is down and all users are locked out");
+        let msg = Envelope::text(
+            self_pid,
+            "Production database is down and all users are locked out",
+        );
 
         let result = esc.handle(msg, &mut ctx);
 
@@ -229,10 +232,8 @@ mod tests {
         let mut ctx = TurnContext::new(self_pid);
 
         let summary = "The database outage is affecting all users and causing complete service unavailability. Immediate intervention is required.";
-        let effect_result = EffectResult::success(
-            EffectId::new(),
-            serde_json::json!({ "content": summary }),
-        );
+        let effect_result =
+            EffectResult::success(EffectId::new(), serde_json::json!({ "content": summary }));
         let msg = Envelope::effect_result(self_pid, effect_result);
 
         let result = esc.handle(msg, &mut ctx);
@@ -245,8 +246,14 @@ mod tests {
 
         if let StepResult::Suspend(req) = result {
             let desc = req.input["description"].as_str().unwrap();
-            assert!(desc.contains("CRITICAL TICKET:"), "missing 'CRITICAL TICKET:' prefix");
-            assert!(desc.contains("Production database is down"), "missing ticket text");
+            assert!(
+                desc.contains("CRITICAL TICKET:"),
+                "missing 'CRITICAL TICKET:' prefix"
+            );
+            assert!(
+                desc.contains("Production database is down"),
+                "missing ticket text"
+            );
             assert!(desc.contains(summary), "missing summary");
         }
 

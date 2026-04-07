@@ -60,9 +60,7 @@ impl StepBehavior for LlmAgentBehavior {
                 if result.status == EffectStatus::Succeeded {
                     StepResult::Done(Reason::Normal)
                 } else {
-                    StepResult::Done(Reason::Custom(
-                        "effect failed".into(),
-                    ))
+                    StepResult::Done(Reason::Custom("effect failed".into()))
                 }
             }
             _ => StepResult::Continue,
@@ -175,7 +173,10 @@ fn test_scheduler_stops_when_idle() {
 
     // Now all agents are waiting — scheduler should be idle
     let stepped = rt.tick();
-    assert_eq!(stepped, 0, "no processes should be stepped when all are WaitingMessage");
+    assert_eq!(
+        stepped, 0,
+        "no processes should be stepped when all are WaitingMessage"
+    );
 
     // run() should exit immediately (not loop 1000 times)
     let total = rt.run(1000);
@@ -210,11 +211,7 @@ fn test_budget_blocks_effect_before_dispatch() {
 
     // Budget violation should be recorded
     let violations = rt.take_budget_violations();
-    assert_eq!(
-        violations.len(),
-        1,
-        "budget gate should block the LLM call"
-    );
+    assert_eq!(violations.len(), 1, "budget gate should block the LLM call");
     assert!(matches!(violations[0].effect_kind, EffectKind::LlmCall));
 
     // Process should have received failure and exited
@@ -256,7 +253,10 @@ fn test_effect_result_wakes_process() {
 
     // tick should now step the process
     let stepped = rt.tick();
-    assert!(stepped > 0, "process should be runnable after effect delivery");
+    assert!(
+        stepped > 0,
+        "process should be runnable after effect delivery"
+    );
 
     // Process handled the result and completed
     let completed = rt.take_completed();
@@ -356,10 +356,7 @@ fn test_reduction_preemption_still_works_for_cpu_heavy() {
         "max_reductions=10 should preempt after ~10, got {}",
         processed
     );
-    assert!(
-        processed > 0,
-        "should have processed at least 1 message"
-    );
+    assert!(processed > 0, "should have processed at least 1 message");
 
     // Run remaining ticks to finish all messages
     rt.run(100);

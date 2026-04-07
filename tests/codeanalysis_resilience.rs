@@ -10,10 +10,8 @@ use zeptort::{
         message::Envelope,
     },
     daemon::behaviors::codeanalysis::{
-        analyzer::FileAnalyzerBehavior,
-        coordinator::AnalysisCoordinator,
-        pattern::PatternDetectorBehavior,
-        synthesizer::SynthesizerBehavior,
+        analyzer::FileAnalyzerBehavior, coordinator::AnalysisCoordinator,
+        pattern::PatternDetectorBehavior, synthesizer::SynthesizerBehavior,
     },
     error::Reason,
     kernel::{process_table::ProcessRuntimeState, runtime::SchedulerRuntime},
@@ -134,9 +132,17 @@ fn test_analyzer_crash_partial_report() {
     let _ = rt.take_completed();
 
     // Deliver summaries for analyzers 1-3.
-    deliver_analyzer_result(&mut rt, analyzers[0], "Summary of lib.rs: entry point module");
+    deliver_analyzer_result(
+        &mut rt,
+        analyzers[0],
+        "Summary of lib.rs: entry point module",
+    );
     deliver_analyzer_result(&mut rt, analyzers[1], "Summary of error.rs: error types");
-    deliver_analyzer_result(&mut rt, analyzers[2], "Summary of map.rs: ordered map wrapper");
+    deliver_analyzer_result(
+        &mut rt,
+        analyzers[2],
+        "Summary of map.rs: ordered map wrapper",
+    );
 
     // Tick: analyzers process effect results and send summaries to coordinator.
     rt.tick();
