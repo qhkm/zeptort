@@ -20,10 +20,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
 
 /// Restart behavior for an external process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -447,6 +450,297 @@ impl ExternalProcessRegistry {
     }
 }
 
+/// Halt request kind sent from the manager to a child watcher task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaltKind {
+    /// SIGTERM, then wait grace period, then SIGKILL if still alive.
+    Graceful,
+    /// SIGKILL immediately.
+    Immediate,
+}
+
+/// In-memory handle to a live child process. Held only while the child is
+/// alive — once the watcher task observes exit, it removes the entry.
+struct LiveChild {
+    pid: u32,
+    halt_tx: tokio::sync::mpsc::Sender<HaltKind>,
+}
+
+/// Result of `ExternalProcessManager::spawn`. Returned to the caller before
+/// the watcher task runs to completion.
+#[derive(Debug, Clone)]
+pub struct SpawnOutcome {
+    pub name: String,
+    pub pid: u32,
+    pub log_file: PathBuf,
+}
+
+/// Owns the registry, the live-children map, and per-process watcher tasks.
+///
+/// One `ExternalProcessManager` instance is created when the daemon starts.
+/// It is shared via `Arc` between the HTTP server (which calls `spawn`,
+/// `halt`, `kill_all`, `list`, `get`) and the watcher tasks (which update
+/// the registry on child exit).
+pub struct ExternalProcessManager {
+    registry: Arc<ExternalProcessRegistry>,
+    live: Arc<AsyncMutex<HashMap<String, LiveChild>>>,
+    log_dir: PathBuf,
+    grace_ms: u64,
+    daemon_addr: Option<String>,
+}
+
+impl ExternalProcessManager {
+    /// Construct a manager. `log_dir` will be created on first spawn if
+    /// it does not exist. `daemon_addr` (if set) is exported as
+    /// `ZEPTORT_DAEMON_ADDR` to wrapped processes for Phase 2 cooperative
+    /// reporting.
+    pub fn new(
+        registry: Arc<ExternalProcessRegistry>,
+        log_dir: PathBuf,
+        grace_ms: u64,
+        daemon_addr: Option<String>,
+    ) -> Self {
+        Self {
+            registry,
+            live: Arc::new(AsyncMutex::new(HashMap::new())),
+            log_dir,
+            grace_ms,
+            daemon_addr,
+        }
+    }
+
+    /// Get a clone of the underlying registry handle (for HTTP read endpoints).
+    pub fn registry(&self) -> Arc<ExternalProcessRegistry> {
+        self.registry.clone()
+    }
+
+    /// Configured graceful shutdown grace period in milliseconds.
+    pub fn grace_ms(&self) -> u64 {
+        self.grace_ms
+    }
+
+    /// Expand `~/` prefix in the configured log directory to the user's
+    /// home directory. Other paths are returned as-is.
+    fn expand_log_dir(raw: &Path) -> PathBuf {
+        let s = raw.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("~/") {
+            if let Ok(home) = std::env::var("HOME") {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+        raw.to_path_buf()
+    }
+
+    /// Spawn a new external process. Persists a record to the registry,
+    /// launches the child via `tokio::process::Command`, redirects stdout
+    /// and stderr to a log file, and starts a watcher task that updates
+    /// the registry when the child exits.
+    ///
+    /// Returns the assigned OS PID and log file path. Errors if the spec
+    /// is invalid, the log file cannot be created, or the command cannot
+    /// be launched.
+    pub async fn spawn(&self, spec: ExternalProcessSpec) -> Result<SpawnOutcome, String> {
+        spec.validate()?;
+
+        // Reject duplicate active names.
+        {
+            let live = self.live.lock().await;
+            if live.contains_key(&spec.name) {
+                return Err(format!("agent '{}' is already running", spec.name));
+            }
+        }
+
+        let expanded_log_dir = Self::expand_log_dir(&self.log_dir);
+        std::fs::create_dir_all(&expanded_log_dir)
+            .map_err(|e| format!("create log dir {}: {e}", expanded_log_dir.display()))?;
+
+        let log_file_path = expanded_log_dir.join(format!("{}.log", spec.name));
+        let stdout_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_file_path)
+            .map_err(|e| format!("open log file {}: {e}", log_file_path.display()))?;
+        let stderr_file = stdout_file
+            .try_clone()
+            .map_err(|e| format!("clone log file handle: {e}"))?;
+
+        let mut command = tokio::process::Command::new(&spec.command);
+        command
+            .args(&spec.args)
+            .current_dir(&spec.cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(stderr_file))
+            .env("ZEPTORT_AGENT_NAME", &spec.name);
+        if let Some(addr) = &self.daemon_addr {
+            command.env("ZEPTORT_DAEMON_ADDR", addr);
+        }
+        for (k, v) in &spec.env {
+            command.env(k, v);
+        }
+
+        let child = command
+            .spawn()
+            .map_err(|e| format!("spawn command '{}': {e}", spec.command))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| "spawned child has no PID (already exited?)".to_string())?;
+        let now_ms = current_millis();
+
+        // Persist the new record in Running state.
+        let mut record = ExternalProcessRecord::new(&spec, log_file_path.clone());
+        record.mark_running(pid, now_ms);
+        self.registry.upsert(&record)?;
+
+        // Set up halt channel and live entry.
+        let (halt_tx, halt_rx) = tokio::sync::mpsc::channel::<HaltKind>(1);
+        {
+            let mut live = self.live.lock().await;
+            live.insert(spec.name.clone(), LiveChild { pid, halt_tx });
+        }
+
+        // Spawn the watcher task. The watcher owns the Child until it exits.
+        let registry = self.registry.clone();
+        let live_handle = self.live.clone();
+        let name_for_watcher = spec.name.clone();
+        let grace_ms = self.grace_ms;
+        tokio::spawn(watch_child(
+            child,
+            halt_rx,
+            registry,
+            live_handle,
+            name_for_watcher,
+            grace_ms,
+        ));
+
+        Ok(SpawnOutcome {
+            name: spec.name,
+            pid,
+            log_file: log_file_path,
+        })
+    }
+
+    /// Wait for a named process to no longer be live. Used by tests to
+    /// observe exit deterministically. Returns the final record or None
+    /// if the process never existed.
+    pub async fn wait_until_exited(
+        &self,
+        name: &str,
+        timeout: std::time::Duration,
+    ) -> Option<ExternalProcessRecord> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            {
+                let live = self.live.lock().await;
+                if !live.contains_key(name) {
+                    // Either never existed or already removed.
+                    return self.registry.get_by_name(name).ok().flatten();
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return self.registry.get_by_name(name).ok().flatten();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+}
+
+async fn watch_child(
+    mut child: tokio::process::Child,
+    mut halt_rx: tokio::sync::mpsc::Receiver<HaltKind>,
+    registry: Arc<ExternalProcessRegistry>,
+    live: Arc<AsyncMutex<HashMap<String, LiveChild>>>,
+    name: String,
+    grace_ms: u64,
+) {
+    let pid = child.id();
+
+    // Outer loop: we may receive a halt request while the child is still
+    // running. After handling it, we go back to waiting on `child.wait()`.
+    let exit_status = loop {
+        tokio::select! {
+            res = child.wait() => {
+                break res;
+            }
+            Some(kind) = halt_rx.recv() => {
+                match kind {
+                    HaltKind::Graceful => {
+                        if let Some(pid) = pid {
+                            send_sigterm(pid);
+                        }
+                        // Wait grace period for the child to exit on its own.
+                        let grace = std::time::Duration::from_millis(grace_ms);
+                        tokio::select! {
+                            res = child.wait() => break res,
+                            _ = tokio::time::sleep(grace) => {
+                                // Grace period elapsed; force kill.
+                                let _ = child.start_kill();
+                            }
+                        }
+                    }
+                    HaltKind::Immediate => {
+                        let _ = child.start_kill();
+                    }
+                }
+            }
+        }
+    };
+
+    let now_ms = current_millis();
+    let (exit_code, signal) = match exit_status {
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                (status.code(), status.signal())
+            }
+            #[cfg(not(unix))]
+            {
+                (status.code(), None)
+            }
+        }
+        Err(e) => {
+            tracing::warn!(name = %name, error = %e, "child wait failed");
+            (None, None)
+        }
+    };
+
+    // Update the registry with the exit outcome.
+    if let Ok(Some(mut record)) = registry.get_by_name(&name) {
+        record.mark_exited(exit_code, signal, now_ms);
+        if let Err(e) = registry.upsert(&record) {
+            tracing::warn!(name = %name, error = %e, "failed to persist exit record");
+        }
+    }
+
+    // Remove from live map.
+    let mut live = live.lock().await;
+    live.remove(&name);
+}
+
+/// Send SIGTERM to a PID via libc. No-op on non-Unix targets (where SIGTERM
+/// has no equivalent). Errors are logged at warn level.
+#[cfg(unix)]
+fn send_sigterm(pid: u32) {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        tracing::warn!(pid, error = %err, "libc::kill SIGTERM failed");
+    }
+}
+
+#[cfg(not(unix))]
+fn send_sigterm(_pid: u32) {
+    tracing::warn!("SIGTERM is a no-op on this platform; halt will SIGKILL after grace period");
+}
+
+fn current_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn row_to_record(row: &rusqlite::Row<'_>) -> Result<ExternalProcessRecord, String> {
     let name: String = row.get("name").map_err(|e| format!("name: {e}"))?;
     let command: String = row.get("command").map_err(|e| format!("command: {e}"))?;
@@ -776,6 +1070,95 @@ mod tests {
         assert!(reg.get_by_name("zeptoclaw").unwrap().is_none());
         // Second delete returns false.
         assert!(!reg.delete("zeptoclaw").unwrap());
+    }
+
+    // ---- ExternalProcessManager (async) ----
+
+    fn make_manager(log_dir: PathBuf) -> Arc<ExternalProcessManager> {
+        let registry = Arc::new(open_test_registry());
+        Arc::new(ExternalProcessManager::new(registry, log_dir, 5_000, None))
+    }
+
+    #[tokio::test]
+    async fn manager_spawn_echo_writes_log_and_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "echo-test".into(),
+            command: "/bin/echo".into(),
+            args: vec!["hello-from-zeptort".into()],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        let outcome = manager.spawn(spec).await.unwrap();
+        assert!(outcome.pid > 0);
+
+        let final_record = manager
+            .wait_until_exited("echo-test", std::time::Duration::from_secs(5))
+            .await
+            .expect("record exists");
+        assert_eq!(final_record.state, ExternalProcessState::Exited);
+        assert_eq!(final_record.exit_code, Some(0));
+
+        // Log file should exist and contain the echoed text.
+        let log_contents = std::fs::read_to_string(&final_record.log_file).unwrap();
+        assert!(
+            log_contents.contains("hello-from-zeptort"),
+            "log did not contain echoed text: {log_contents}"
+        );
+    }
+
+    #[tokio::test]
+    async fn manager_rejects_duplicate_active_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manager = make_manager(tmp.path().to_path_buf());
+        let spec = ExternalProcessSpec {
+            name: "dup-test".into(),
+            command: "/bin/sleep".into(),
+            args: vec!["5".into()],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec.clone()).await.unwrap();
+        let err = manager.spawn(spec).await.unwrap_err();
+        assert!(err.contains("already running"));
+    }
+
+    #[tokio::test]
+    async fn manager_injects_zeptort_env_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = Arc::new(open_test_registry());
+        let manager = Arc::new(ExternalProcessManager::new(
+            registry,
+            tmp.path().to_path_buf(),
+            5_000,
+            Some("127.0.0.1:9090".into()),
+        ));
+        let spec = ExternalProcessSpec {
+            name: "env-test".into(),
+            command: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                "echo NAME=$ZEPTORT_AGENT_NAME ADDR=$ZEPTORT_DAEMON_ADDR".into(),
+            ],
+            cwd: PathBuf::from("/tmp"),
+            restart_policy: ExternalRestartPolicy::Never,
+            max_restarts: 0,
+            env: HashMap::new(),
+        };
+        manager.spawn(spec).await.unwrap();
+        let record = manager
+            .wait_until_exited("env-test", std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(record.exit_code, Some(0));
+        let log = std::fs::read_to_string(&record.log_file).unwrap();
+        assert!(log.contains("NAME=env-test"), "log: {log}");
+        assert!(log.contains("ADDR=127.0.0.1:9090"), "log: {log}");
     }
 
     #[test]
