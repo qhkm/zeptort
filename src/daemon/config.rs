@@ -12,6 +12,58 @@ pub struct DaemonConfig {
     #[serde(default)]
     pub agents: Vec<AgentConfig>,
     pub shield: Option<ShieldSection>,
+    #[serde(default)]
+    pub external_agents: ExternalAgentsConfig,
+}
+
+/// Defaults applied to wrapped external processes when CLI flags are absent.
+///
+/// All fields are optional in the TOML; an empty `[external_agents]` block
+/// (or no block at all) yields the same defaults as the built-in values here.
+#[derive(Debug, Deserialize, Clone, PartialEq)]
+pub struct ExternalAgentsConfig {
+    #[serde(default = "default_external_restart_policy")]
+    pub default_restart_policy: String,
+    #[serde(default = "default_external_max_restarts")]
+    pub default_max_restarts: u32,
+    #[serde(default = "default_external_backoff")]
+    pub default_backoff: String,
+    #[serde(default = "default_external_log_dir")]
+    pub log_dir: String,
+    #[serde(default = "default_external_grace_ms")]
+    pub graceful_shutdown_grace_ms: u64,
+}
+
+impl Default for ExternalAgentsConfig {
+    fn default() -> Self {
+        Self {
+            default_restart_policy: default_external_restart_policy(),
+            default_max_restarts: default_external_max_restarts(),
+            default_backoff: default_external_backoff(),
+            log_dir: default_external_log_dir(),
+            graceful_shutdown_grace_ms: default_external_grace_ms(),
+        }
+    }
+}
+
+fn default_external_restart_policy() -> String {
+    "on-failure".into()
+}
+
+fn default_external_max_restarts() -> u32 {
+    3
+}
+
+fn default_external_backoff() -> String {
+    "exponential".into()
+}
+
+fn default_external_log_dir() -> String {
+    "~/.zeptort/agents".into()
+}
+
+fn default_external_grace_ms() -> u64 {
+    5000
 }
 
 #[derive(Debug, Deserialize, Clone, PartialEq)]
@@ -685,5 +737,56 @@ Http = ["prompt"]
         assert!(result
             .unwrap_err()
             .contains("path 'prompt' is not valid for effect kind 'Http'"));
+    }
+
+    #[test]
+    fn test_external_agents_default_when_omitted() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+"#;
+        let cfg = DaemonConfig::from_toml(toml_str).unwrap();
+        assert_eq!(cfg.external_agents.default_restart_policy, "on-failure");
+        assert_eq!(cfg.external_agents.default_max_restarts, 3);
+        assert_eq!(cfg.external_agents.default_backoff, "exponential");
+        assert_eq!(cfg.external_agents.log_dir, "~/.zeptort/agents");
+        assert_eq!(cfg.external_agents.graceful_shutdown_grace_ms, 5000);
+    }
+
+    #[test]
+    fn test_external_agents_override() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[external_agents]
+default_restart_policy = "always"
+default_max_restarts = 10
+log_dir = "/var/log/zeptort"
+graceful_shutdown_grace_ms = 1000
+"#;
+        let cfg = DaemonConfig::from_toml(toml_str).unwrap();
+        assert_eq!(cfg.external_agents.default_restart_policy, "always");
+        assert_eq!(cfg.external_agents.default_max_restarts, 10);
+        assert_eq!(cfg.external_agents.log_dir, "/var/log/zeptort");
+        assert_eq!(cfg.external_agents.graceful_shutdown_grace_ms, 1000);
+        // Unset field still uses default.
+        assert_eq!(cfg.external_agents.default_backoff, "exponential");
+    }
+
+    #[test]
+    fn test_external_agents_partial_override() {
+        let toml_str = r#"
+[daemon]
+bind = "127.0.0.1:9090"
+
+[external_agents]
+default_max_restarts = 5
+"#;
+        let cfg = DaemonConfig::from_toml(toml_str).unwrap();
+        assert_eq!(cfg.external_agents.default_max_restarts, 5);
+        // All other fields fall back to defaults.
+        assert_eq!(cfg.external_agents.default_restart_policy, "on-failure");
+        assert_eq!(cfg.external_agents.default_backoff, "exponential");
     }
 }
