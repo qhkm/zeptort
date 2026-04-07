@@ -1,8 +1,8 @@
 # ZeptoVM SPEC-v03 Gap Analysis
 
-**Date:** 2026-03-06
+**Date:** 2026-04-08
 **Source:** `docs/internal/ZEPTOVM-SPEC-v03-review.md` (Codex design review)
-**Compared against:** Current implementation (331 tests, 50+ files, ~13k LOC)
+**Compared against:** Current implementation (781 tests with `--features cli`, ~17k LOC)
 
 ---
 
@@ -85,7 +85,32 @@
 | AVM3 | Context-aware scanning | DONE | Per-EffectKind field extraction, user-role filter, typed redaction, TOML field_policy, field-path audit in journal (commit c1003e5) |
 | AVM4 | CLI dashboard | DONE | `zeptort top` (one-shot + JSON + live TUI), `zeptort audit` |
 
-### Tier 6 — Next priorities
+### Tier 6 — Agent VM Phase 1 (completed 2026-04-08)
+
+The Agent VM lets `zeptort` wrap arbitrary external commands (e.g.
+`zeptort run zeptoclaw`) under daemon supervision — separate from the
+in-process StepBehavior actor model. Phase 1 is background-first: spawn,
+log capture, restart, halt/kill, recovery sweep, HTTP + CLI control.
+
+| # | Feature | Status | Details |
+|---|---------|--------|---------|
+| AVM-P1.1 | Tokio process feature + libc dep | DONE | commit `12b6d8c` |
+| AVM-P1.2 | `[external_agents]` config section | DONE | commit `2b7fea1` |
+| AVM-P1.3 | `external_process.rs` core types | DONE | commit `9de47fb` (Spec, Record, State, RestartPolicy) |
+| AVM-P1.4 | `ExternalProcessRegistry` (SQLite) | DONE | commit `9f14f18` (open + CRUD + sweep) |
+| AVM-P1.5 | Spawn primitive + log redirection | DONE | commit `cf9c129` (per-agent log file under `log_dir`) |
+| AVM-P1.6 | Halt + kill primitives | DONE | commit `0a243e3` (libc SIGTERM grace + SIGKILL fallback, kill_all) |
+| AVM-P1.7 | Restart loop with exponential backoff | DONE | commit `bf69fba` (100ms × 2ⁿ capped at 30s, max_restarts) |
+| AVM-P1.8 | Journal integration | DONE | commit `25263fc` (ProcessSpawned/Exited/ChildRestarted/MessageReceived via ExternalJournalSink) |
+| AVM-P1.9 | Wire into Daemon lifecycle | DONE | commit `b1c0e93` (separate `*_external.db`, recovery sweep on startup) |
+| AVM-P1.10 | HTTP endpoints | DONE | commit `15f762f` (POST/GET `/agents/external`, halt, kill, ping) |
+| AVM-P1.11 | CLI subcommands | DONE | commit `b425a59` (`zeptort run/status/halt/kill/ping`) |
+| AVM-P1.12 | End-to-end integration tests | DONE | commit `8deb049` (`tests/external_process_lifecycle.rs`, 5 tests) |
+
+**Spec:** `docs/superpowers/specs/2026-04-08-zeptort-run-mvp-design.md`
+(commit `46b8d1c`)
+
+### Tier 7 — Next priorities
 
 | # | Feature | Status | Effort | Notes |
 |---|---------|--------|--------|-------|
@@ -94,8 +119,11 @@
 | N3 | `/status/summary` endpoint | NOT DONE | Medium | Tier 2 dashboard: per-process turns/effects/restarts |
 | N4 | Web dashboard | NOT DONE | Medium | Browser-based alternative to `zeptort top --live` |
 | N5 | CliExec/SandboxExec workers | NOT DONE | Medium | Wire ZeptoCapsule into reactor for real sandbox execution (X5) |
+| N6 | Agent VM Phase 2: streaming attach | NOT DONE | Medium | PTY allocation, live stdout/stderr forwarding (`zeptort attach <name>`) |
+| N7 | Agent VM Phase 2: per-agent gas budgets | NOT DONE | Medium | Budget tracking on external processes (CPU s, wall clock, mem-MB-s) |
+| N8 | Agent VM Phase 2: privacy log per agent | NOT DONE | Small | Filter shield audit by external agent name in `zeptort status` |
 
-### Tier 7 — Strategic / Research (not yet needed)
+### Tier 8 — Strategic / Research (not yet needed)
 
 | # | Feature | Status | Notes |
 |---|---------|--------|-------|
