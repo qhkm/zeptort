@@ -1,6 +1,7 @@
 pub mod behaviors;
 pub mod config;
 pub mod daemon;
+pub mod external_process;
 pub mod factory;
 pub mod mcp;
 pub mod server;
