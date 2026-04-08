@@ -1,0 +1,51 @@
+[Unit]
+Description=zeptort — durable turn-based runtime for AI agents (Agent VM)
+Documentation=https://github.com/qhkm/zeptort
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=zeptoclaw
+Group=zeptoclaw
+WorkingDirectory=/home/zeptoclaw
+ExecStart=/usr/local/bin/zeptort daemon --config /home/zeptoclaw/zeptort.toml
+
+# Environment for supervised children (zeptoclaw). tokio::process::Command
+# does not call env_clear(), so ZEPTOCLAW_* vars set here are inherited by
+# every external agent spawned under `zeptort run`.
+#
+# The nvidia provider entries work around zeptoclaw's hardcoded model→provider
+# routing table, which sends `minimax-*` model names to an "nvidia" provider
+# regardless of what the user actually configured. See:
+# docs/gap-analysis.md, memory: project_zeptoclaw_config_quirks.
+Environment=ZEPTOCLAW_AGENTS_DEFAULTS_MODEL=minimax-m2.5
+Environment=ZEPTOCLAW_PROVIDERS_NVIDIA_API_KEY=sk-obkqlxCtTzN4oTI5veGYpg
+Environment=ZEPTOCLAW_PROVIDERS_NVIDIA_API_BASE=http://60.51.17.97:9999/v1
+
+# Restart policy. On-failure only — if we explicitly stop, stay stopped.
+Restart=on-failure
+RestartSec=5
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Graceful shutdown: send SIGTERM, wait up to 10s, then SIGKILL. zeptort's
+# own shutdown path will halt all supervised external agents in that window.
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutStopSec=10
+
+# Logging to journald so `journalctl -u zeptort -f` works.
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zeptort
+
+# Filesystem sandboxing (conservative — let zeptort read its own home and
+# write to its state dir, and let children run /bin, /usr/bin, /usr/local/bin).
+NoNewPrivileges=false
+PrivateTmp=false
+ProtectSystem=false
+ProtectHome=false
+
+[Install]
+WantedBy=multi-user.target

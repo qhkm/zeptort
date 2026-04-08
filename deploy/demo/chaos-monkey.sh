@@ -1,0 +1,240 @@
+#!/usr/bin/env bash
+# ============================================================================
+# zeptort chaos-monkey demo
+# ============================================================================
+#
+# A ~60-second live demo showing the Agent VM Phase 1 supervision story:
+# spawn → kill -9 → auto-restart → backoff → daemon crash → recovery sweep.
+#
+# Requirements:
+#   - zeptort installed at /usr/local/bin/zeptort (or in PATH)
+#   - systemd unit `zeptort.service` running (see deploy/systemd/)
+#   - A config with [external_agents] — see deploy/systemd/zeptort.service
+#     Environment= lines for the zeptoclaw routing workaround
+#
+# Usage:
+#   ./chaos-monkey.sh           # full demo with pauses for audience reactions
+#   PAUSE=0 ./chaos-monkey.sh   # skip pauses (for CI / dry-run testing)
+#   FAST=1 ./chaos-monkey.sh    # short pauses (for rehearsal)
+#
+# The demo is idempotent — you can re-run it and it will clean up prior state.
+# ============================================================================
+
+set -euo pipefail
+
+# ----- styling ---------------------------------------------------------------
+if [[ -t 1 ]]; then
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RED=$'\033[31m'
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    BLUE=$'\033[34m'
+    MAGENTA=$'\033[35m'
+    CYAN=$'\033[36m'
+    RESET=$'\033[0m'
+else
+    BOLD= DIM= RED= GREEN= YELLOW= BLUE= MAGENTA= CYAN= RESET=
+fi
+
+banner() {
+    echo
+    echo "${BOLD}${CYAN}━━━ $* ━━━${RESET}"
+}
+
+narrate() {
+    echo "${BOLD}${BLUE}>>${RESET} $*"
+}
+
+cmd() {
+    echo "${DIM}\$${RESET} ${YELLOW}$*${RESET}"
+}
+
+ok() {
+    echo "${GREEN}✓${RESET} $*"
+}
+
+fail() {
+    echo "${RED}✗${RESET} $*" >&2
+}
+
+pause() {
+    local secs="${1:-2}"
+    if [[ "${PAUSE:-1}" == "0" ]]; then
+        return
+    fi
+    if [[ "${FAST:-0}" == "1" ]]; then
+        secs=1
+    fi
+    sleep "$secs"
+}
+
+# ----- pre-flight ------------------------------------------------------------
+
+if ! command -v zeptort >/dev/null 2>&1; then
+    fail "zeptort not in PATH. Install to /usr/local/bin and retry."
+    exit 1
+fi
+
+if ! command -v zeptoclaw >/dev/null 2>&1; then
+    fail "zeptoclaw not in PATH. Install via https://zeptoclaw.com/setup.sh and retry."
+    exit 1
+fi
+
+AGENT_NAME="chaos-monkey-demo"
+
+banner "PRE-FLIGHT"
+cmd "zeptort ping"
+if zeptort ping; then
+    ok "daemon reachable"
+else
+    fail "daemon not reachable. Start it with: sudo systemctl start zeptort"
+    exit 1
+fi
+
+# Clean any stale agent from a previous run so the demo is idempotent.
+if zeptort status "$AGENT_NAME" >/dev/null 2>&1; then
+    cmd "zeptort halt $AGENT_NAME  # cleanup from previous run"
+    zeptort halt "$AGENT_NAME" 2>/dev/null || true
+fi
+
+# ----- Act 1: spawn & verify -------------------------------------------------
+
+banner "ACT 1 — SPAWN ZEPTOCLAW UNDER SUPERVISION"
+narrate "Launch a real AI agent (zeptoclaw) with restart=always. The daemon"
+narrate "becomes its supervisor — like systemd, but with a durable journal."
+pause 3
+
+cmd "zeptort run --name $AGENT_NAME --restart always --max-restarts 10 -- zeptoclaw agent -m 'Say hello in exactly 5 words.' --no-stream"
+zeptort run --name "$AGENT_NAME" \
+    --restart always \
+    --max-restarts 10 \
+    -- zeptoclaw agent -m "Say hello in exactly 5 words." --no-stream
+pause 2
+
+cmd "zeptort status $AGENT_NAME"
+zeptort status "$AGENT_NAME" | head -8
+pause 3
+
+# ----- Act 2: kill -9 once, watch it respawn ---------------------------------
+
+banner "ACT 2 — CHAOS MONKEY PULL #1 (SIGKILL -9)"
+narrate "Kill the agent with SIGKILL. No chance for cleanup. The supervisor"
+narrate "should notice within 100ms and restart it."
+pause 3
+
+get_pid() {
+    zeptort status "$AGENT_NAME" 2>/dev/null \
+        | awk -F: '/^PID:/ {gsub(/ /,""); print $2; exit}' \
+        | tr -d '-'
+}
+
+PID_BEFORE=$(get_pid)
+narrate "current supervised pid = ${BOLD}${PID_BEFORE:-<none>}${RESET}"
+pause 1
+
+if [[ -n "${PID_BEFORE}" && "${PID_BEFORE}" != "0" ]]; then
+    cmd "kill -9 ${PID_BEFORE}"
+    kill -9 "${PID_BEFORE}" 2>/dev/null || true
+    ok "child process killed"
+fi
+pause 2
+
+cmd "zeptort status $AGENT_NAME"
+zeptort status "$AGENT_NAME" | head -10
+PID_AFTER=$(get_pid)
+if [[ -n "${PID_AFTER}" && "${PID_AFTER}" != "${PID_BEFORE}" ]]; then
+    ok "supervisor respawned the agent with new pid = ${BOLD}${PID_AFTER}${RESET}"
+else
+    narrate "(respawn may still be in flight — check restart counter above)"
+fi
+pause 3
+
+# ----- Act 3: kill -9 again, watch backoff -----------------------------------
+
+banner "ACT 3 — CHAOS MONKEY PULL #2 (BACKOFF KICKS IN)"
+narrate "Kill it again. And again. This is where exponential backoff appears"
+narrate "in the restart counter — the supervisor doesn't retry in a tight loop."
+pause 3
+
+for i in 1 2; do
+    PID=$(get_pid)
+    if [[ -n "${PID}" && "${PID}" != "0" ]]; then
+        cmd "kill -9 ${PID}  # round ${i}"
+        kill -9 "${PID}" 2>/dev/null || true
+        pause 1
+    fi
+done
+
+cmd "zeptort status $AGENT_NAME"
+zeptort status "$AGENT_NAME" | head -10
+pause 3
+
+# ----- Act 4: kill the daemon itself -----------------------------------------
+
+banner "ACT 4 — KILL THE SUPERVISOR ITSELF"
+narrate "Now the big one: kill the zeptort daemon. Its supervised child"
+narrate "becomes an orphan. When the daemon restarts, the recovery sweep"
+narrate "finds the orphan in the SQLite registry and resurrects it."
+pause 3
+
+DAEMON_PID=$(pgrep -x zeptort | head -1 || true)
+narrate "daemon pid = ${BOLD}${DAEMON_PID:-<unknown>}${RESET}"
+pause 1
+
+if systemctl is-active --quiet zeptort 2>/dev/null; then
+    cmd "sudo systemctl kill -s SIGKILL zeptort"
+    sudo systemctl kill -s SIGKILL zeptort
+    ok "daemon hard-killed via systemd"
+    pause 2
+
+    cmd "sudo systemctl start zeptort    # (systemd also auto-restarts)"
+    sudo systemctl start zeptort || true
+else
+    # Fallback: the user is running the daemon by hand, not under systemd.
+    if [[ -n "${DAEMON_PID}" ]]; then
+        cmd "kill -9 ${DAEMON_PID}"
+        kill -9 "${DAEMON_PID}" 2>/dev/null || true
+        ok "daemon killed"
+        pause 2
+        narrate "(restart daemon manually if needed — systemd isn't managing it)"
+    fi
+fi
+
+# Wait for daemon to come back up.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+    if zeptort ping >/dev/null 2>&1; then
+        ok "daemon is back"
+        break
+    fi
+    sleep 1
+done
+pause 1
+
+cmd "zeptort status $AGENT_NAME"
+zeptort status "$AGENT_NAME" | head -10
+pause 2
+
+# ----- Act 5: audit chain ----------------------------------------------------
+
+banner "ACT 5 — HASH-CHAINED AUDIT TRAIL"
+narrate "Every lifecycle event survived the crash. The journal is a"
+narrate "SHA-256 hash chain — tamper with any entry and the chain breaks."
+pause 3
+
+cmd "zeptort audit"
+zeptort audit
+pause 3
+
+# ----- outro -----------------------------------------------------------------
+
+banner "DEMO COMPLETE"
+narrate "What you just saw:"
+echo "  ${GREEN}•${RESET} ${BOLD}Agent VM Phase 1${RESET} — tokio-supervised external processes"
+echo "  ${GREEN}•${RESET} ${BOLD}Instant restart${RESET} on SIGKILL, with exponential backoff"
+echo "  ${GREEN}•${RESET} ${BOLD}Recovery sweep${RESET} — survives a daemon crash"
+echo "  ${GREEN}•${RESET} ${BOLD}Hash-chained audit${RESET} — tamper-evident event log"
+echo
+narrate "${DIM}$ zeptort halt ${AGENT_NAME}${RESET}  ${DIM}# cleanup${RESET}"
+zeptort halt "$AGENT_NAME" 2>/dev/null || true
+ok "done"
