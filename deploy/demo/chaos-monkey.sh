@@ -125,6 +125,11 @@ fi
 
 AGENT_NAME="chaos-monkey-demo"
 
+# Config path: on Pi/Linux the systemd unit uses /home/zeptoclaw/zeptort.toml,
+# on Mac the default is ~/.zeptort/zeptort.toml. Override with ZEPTORT_CONFIG
+# if you want to run the demo against a config elsewhere.
+ZEPTORT_CONFIG="${ZEPTORT_CONFIG:-$HOME/.zeptort/zeptort.toml}"
+
 banner "PRE-FLIGHT"
 cmd "zeptort ping"
 if zeptort ping; then
@@ -156,11 +161,24 @@ narrate "Launch a real AI agent (zeptoclaw) with restart=always. The daemon"
 narrate "becomes its supervisor — like systemd, but with a durable journal."
 pause 3
 
-cmd "zeptort run --name $AGENT_NAME --restart always --max-restarts 10 -- zeptoclaw agent -m 'Say hello in exactly 5 words.' --no-stream"
+# We supervise /bin/sleep 300 rather than `zeptoclaw agent -m ...` on purpose:
+#   - sleep is long-running, so the child is guaranteed alive during Acts 2-4
+#     when we're killing it. A zeptoclaw agent call completes in 6-10s and
+#     leaves nothing to kill for the rest of the script.
+#   - sleep has no LLM dependency — the demo is about the SUPERVISOR's
+#     behavior, not about whether the LLM gateway is up that day.
+#   - no respawn storm: `--restart always` on a command that exits naturally
+#     every few seconds leads to an unkillable respawn loop that burns the
+#     restart budget between the script's final halt and the next run.
+#
+# Narration: "In production, this would be `zeptoclaw agent` or
+# `zeptoclaw daemon`. We're using sleep so you can see what the supervisor
+# does without the noise of an in-flight LLM call."
+cmd "zeptort run --name $AGENT_NAME --restart always --max-restarts 10 -- /bin/sleep 300"
 zeptort run --name "$AGENT_NAME" \
     --restart always \
     --max-restarts 10 \
-    -- zeptoclaw agent -m "Say hello in exactly 5 words." --no-stream
+    -- /bin/sleep 300
 pause 2
 
 cmd "zeptort status $AGENT_NAME"
@@ -233,7 +251,8 @@ DAEMON_PID=$(pgrep -x zeptort | head -1 || true)
 narrate "daemon pid = ${BOLD}${DAEMON_PID:-<unknown>}${RESET}"
 pause 1
 
-if systemctl is-active --quiet zeptort 2>/dev/null; then
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet zeptort 2>/dev/null; then
+    # systemd path (Pi / Linux): systemd auto-restarts after the kill.
     cmd "sudo systemctl kill -s SIGKILL zeptort"
     sudo systemctl kill -s SIGKILL zeptort
     ok "daemon hard-killed via systemd"
@@ -242,13 +261,22 @@ if systemctl is-active --quiet zeptort 2>/dev/null; then
     cmd "sudo systemctl start zeptort    # (systemd also auto-restarts)"
     sudo systemctl start zeptort || true
 else
-    # Fallback: the user is running the daemon by hand, not under systemd.
+    # Manual/Mac path: kill by pid, then respawn the daemon ourselves so
+    # the recovery-sweep narrative still works. This is the "stand-in for
+    # systemd" when running the demo on a laptop without a service manager.
     if [[ -n "${DAEMON_PID}" ]]; then
         cmd "kill -9 ${DAEMON_PID}"
         kill -9 "${DAEMON_PID}" 2>/dev/null || true
-        ok "daemon killed"
+        ok "daemon hard-killed"
         pause 2
-        narrate "(restart daemon manually if needed — systemd isn't managing it)"
+
+        cmd "zeptort daemon --config $ZEPTORT_CONFIG &  # respawning (stand-in for systemd)"
+        nohup zeptort daemon --config "$ZEPTORT_CONFIG" \
+            > /tmp/zeptort-chaos-daemon.log 2>&1 &
+        disown
+        ok "daemon respawning"
+    else
+        fail "could not find daemon pid — is zeptort actually running?"
     fi
 fi
 
@@ -288,4 +316,5 @@ echo "  ${GREEN}•${RESET} ${BOLD}Hash-chained audit${RESET} — tamper-evident
 echo
 narrate "${DIM}$ zeptort halt ${AGENT_NAME}${RESET}  ${DIM}# cleanup${RESET}"
 zeptort halt "$AGENT_NAME" 2>/dev/null || true
+wait_for_exit "$AGENT_NAME" 8 || fail "agent did not exit cleanly after halt"
 ok "done"
