@@ -221,19 +221,33 @@ pause 3
 
 # ----- Act 3: kill -9 again, watch backoff -----------------------------------
 
-banner "ACT 3 — CHAOS MONKEY PULL #2 (BACKOFF KICKS IN)"
-narrate "Kill it again. And again. This is where exponential backoff appears"
-narrate "in the restart counter — the supervisor doesn't retry in a tight loop."
+banner "ACT 3 — RAPID-FIRE CHAOS (BACKOFF KICKS IN)"
+narrate "Keep killing. The counter should climb relentlessly — and you'll"
+narrate "see the exponential backoff kick in (100ms, 200ms, 400ms, 800ms)"
+narrate "between each restart. The supervisor doesn't thrash in a tight loop."
 pause 3
 
-for i in 1 2; do
-    PID=$(get_pid)
-    if [[ -n "${PID}" && "${PID}" != "0" ]]; then
-        cmd "kill -9 ${PID}  # round ${i}"
+# Five rapid kills. Between each kill we need a short delay to let the
+# supervisor actually respawn the child (otherwise get_pid returns the
+# stale pid of a process we already killed). 0.6s is enough for exponential
+# backoff rounds 1-5 (100 + 200 + 400 + 800 + 1600 = 3.1s cumulative).
+for i in 1 2 3 4 5; do
+    # Wait for a live pid to appear — the supervisor's backoff sleep may
+    # still be in progress from the prior round.
+    for wait in 1 2 3 4 5 6; do
+        PID=$(get_pid)
+        [[ -n "${PID}" && "${PID}" != "0" && "${PID}" != "-" ]] && break
+        sleep 0.25
+    done
+    if [[ -n "${PID}" && "${PID}" != "0" && "${PID}" != "-" ]]; then
+        cmd "kill -9 ${PID}  # round ${i}/5"
         kill -9 "${PID}" 2>/dev/null || true
-        pause 1
+        sleep 0.5
+    else
+        narrate "(round ${i}: no live pid — supervisor in backoff)"
     fi
 done
+pause 1
 
 cmd "zeptort status $AGENT_NAME"
 show_status "$AGENT_NAME" 10
@@ -280,15 +294,28 @@ else
     fi
 fi
 
-# Wait for daemon to come back up.
-for i in 1 2 3 4 5 6 7 8 9 10; do
+# Wait for daemon to come back up. Recovery-sweep respawns block HTTP
+# server startup: each orphan in `running` state triggers an awaited
+# respawn_recovered() before `run()` gets to the HTTP bind. Backoff
+# accumulates (100ms → 200ms → 400ms...), so we give it up to 30s
+# rather than 10 to survive a registry with a few stale orphans.
+DAEMON_READY=0
+for i in $(seq 1 30); do
     if zeptort ping >/dev/null 2>&1; then
-        ok "daemon is back"
+        ok "daemon is back (after ${i}s)"
+        DAEMON_READY=1
         break
     fi
     sleep 1
 done
-pause 1
+if [[ "${DAEMON_READY}" != "1" ]]; then
+    fail "daemon did not come back within 30s — Act 4 cannot continue"
+    fail "  check /tmp/zeptort-chaos-daemon.log for startup errors"
+    exit 1
+fi
+# Give the supervisor a beat to resurrect the orphaned child before we
+# query status — otherwise we catch it mid-respawn and see stale data.
+pause 2
 
 cmd "zeptort status $AGENT_NAME"
 show_status "$AGENT_NAME" 10
