@@ -1,0 +1,633 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zeptort agent VM dashboard</title>
+<style>
+:root {
+    --bg: #0a0e1a;
+    --bg-card: #141828;
+    --bg-card-hover: #1c2236;
+    --border: #2a3042;
+    --text: #e6edf3;
+    --text-dim: #7d8590;
+    --accent: #00f0ff;
+    --green: #00ff88;
+    --amber: #ffaa00;
+    --red: #ff3355;
+    --blue: #00aaff;
+    --grey: #5a6178;
+}
+
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+    font-feature-settings: "tnum" 1;
+    overflow-x: hidden;
+}
+
+body {
+    padding: 32px 48px;
+    min-height: 100vh;
+}
+
+/* ---------- header ---------- */
+header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    margin-bottom: 36px;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 24px;
+}
+
+.title-block h1 {
+    font-size: 36px;
+    font-weight: 700;
+    letter-spacing: -0.5px;
+}
+
+.title-block h1 .accent {
+    color: var(--accent);
+}
+
+.title-block .subtitle {
+    color: var(--text-dim);
+    font-size: 14px;
+    margin-top: 4px;
+    font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+.metrics {
+    display: flex;
+    gap: 48px;
+    align-items: flex-start;
+}
+
+.metric {
+    text-align: right;
+}
+
+.metric .label {
+    color: var(--text-dim);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    margin-bottom: 4px;
+}
+
+.metric .value {
+    font-size: 32px;
+    font-weight: 700;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    transition: color 0.2s ease;
+}
+
+.metric .value.flash {
+    color: var(--accent);
+    animation: flash-accent 0.4s ease;
+}
+
+@keyframes flash-accent {
+    0% { color: var(--accent); transform: scale(1.08); }
+    100% { color: var(--text); transform: scale(1); }
+}
+
+.daemon-indicator {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 13px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.daemon-indicator .dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 12px var(--green);
+    animation: pulse-green 2s ease infinite;
+}
+
+.daemon-indicator.down .dot {
+    background: var(--red);
+    box-shadow: 0 0 12px var(--red);
+    animation: pulse-red 0.8s ease infinite;
+}
+
+.daemon-indicator.down {
+    border-color: var(--red);
+    color: var(--red);
+}
+
+@keyframes pulse-green {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+}
+
+@keyframes pulse-red {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.3; }
+}
+
+/* ---------- agent grid ---------- */
+.grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+    gap: 20px;
+}
+
+.empty-state {
+    grid-column: 1 / -1;
+    text-align: center;
+    padding: 80px 20px;
+    color: var(--text-dim);
+    font-size: 18px;
+    border: 2px dashed var(--border);
+    border-radius: 12px;
+}
+
+.empty-state .hint {
+    margin-top: 12px;
+    font-size: 13px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--accent);
+}
+
+/* ---------- card ---------- */
+.card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 22px;
+    transition: border-color 0.2s ease, transform 0.2s ease, background 0.2s ease;
+    position: relative;
+    overflow: hidden;
+}
+
+.card:hover {
+    border-color: var(--text-dim);
+    background: var(--bg-card-hover);
+}
+
+.card.flash-respawn {
+    animation: flash-respawn 0.8s ease;
+}
+
+@keyframes flash-respawn {
+    0% { border-color: var(--red); box-shadow: 0 0 30px rgba(255, 51, 85, 0.4); }
+    50% { border-color: var(--amber); box-shadow: 0 0 30px rgba(255, 170, 0, 0.4); }
+    100% { border-color: var(--border); box-shadow: none; }
+}
+
+.card.flash-spawn {
+    animation: flash-spawn 0.6s ease;
+}
+
+@keyframes flash-spawn {
+    0% { border-color: var(--green); box-shadow: 0 0 30px rgba(0, 255, 136, 0.5); }
+    100% { border-color: var(--border); box-shadow: none; }
+}
+
+.card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+}
+
+.card-name {
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--text);
+    letter-spacing: -0.2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 200px;
+}
+
+.state-chip {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    padding: 5px 10px;
+    border-radius: 4px;
+    border: 1px solid;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.state-chip.running {
+    color: var(--green);
+    border-color: var(--green);
+    background: rgba(0, 255, 136, 0.1);
+    animation: pulse-bg-green 2s ease infinite;
+}
+
+@keyframes pulse-bg-green {
+    0%, 100% { background: rgba(0, 255, 136, 0.1); }
+    50% { background: rgba(0, 255, 136, 0.18); }
+}
+
+.state-chip.exited {
+    color: var(--grey);
+    border-color: var(--grey);
+    background: rgba(90, 97, 120, 0.1);
+}
+
+.state-chip.starting {
+    color: var(--blue);
+    border-color: var(--blue);
+    background: rgba(0, 170, 255, 0.1);
+}
+
+.state-chip.halting {
+    color: var(--amber);
+    border-color: var(--amber);
+    background: rgba(255, 170, 0, 0.1);
+}
+
+.field-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    padding: 6px 0;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 13px;
+}
+
+.field-label {
+    color: var(--text-dim);
+    text-transform: uppercase;
+    font-size: 10px;
+    letter-spacing: 1px;
+}
+
+.field-value {
+    color: var(--text);
+    font-weight: 600;
+    font-size: 14px;
+}
+
+.restart-counter {
+    margin-top: 14px;
+    padding: 14px 16px;
+    background: rgba(0, 0, 0, 0.3);
+    border-radius: 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border: 1px solid var(--border);
+    transition: all 0.2s ease;
+}
+
+.restart-counter .label {
+    font-size: 10px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+}
+
+.restart-counter .count {
+    font-size: 28px;
+    font-weight: 800;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--text);
+    line-height: 1;
+}
+
+.restart-counter .max {
+    color: var(--text-dim);
+    font-size: 16px;
+    font-weight: 400;
+}
+
+.restart-counter.bumped {
+    background: rgba(255, 51, 85, 0.15);
+    border-color: var(--red);
+    animation: bump 0.8s ease;
+}
+
+.restart-counter.bumped .count {
+    animation: bump-text 0.8s ease;
+}
+
+@keyframes bump {
+    0% { transform: scale(1); }
+    30% { transform: scale(1.04); }
+    100% { transform: scale(1); }
+}
+
+@keyframes bump-text {
+    0% { color: var(--text); }
+    30% { color: var(--red); transform: scale(1.2); }
+    100% { color: var(--text); transform: scale(1); }
+}
+
+/* ---------- daemon-down overlay ---------- */
+.overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(10, 14, 26, 0.92);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.4s ease;
+    z-index: 100;
+}
+
+.overlay.visible {
+    opacity: 1;
+    pointer-events: auto;
+}
+
+.overlay .banner {
+    font-size: 56px;
+    font-weight: 800;
+    color: var(--red);
+    text-shadow: 0 0 40px rgba(255, 51, 85, 0.6);
+    margin-bottom: 24px;
+    letter-spacing: -1px;
+    animation: shake 0.5s ease infinite;
+}
+
+@keyframes shake {
+    0%, 100% { transform: translateX(0); }
+    25% { transform: translateX(-3px); }
+    75% { transform: translateX(3px); }
+}
+
+.overlay .sub {
+    font-size: 18px;
+    color: var(--text-dim);
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+/* ---------- footer ---------- */
+footer {
+    margin-top: 48px;
+    padding-top: 16px;
+    border-top: 1px solid var(--border);
+    color: var(--text-dim);
+    font-size: 11px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    text-align: center;
+}
+</style>
+</head>
+<body>
+
+<header>
+    <div class="title-block">
+        <h1>zeptort <span class="accent">agent VM</span></h1>
+        <div class="subtitle">durable runtime for AI agents · live dashboard</div>
+    </div>
+    <div class="metrics">
+        <div class="metric">
+            <div class="label">hash chain</div>
+            <div class="value" id="audit-count">—</div>
+        </div>
+        <div class="metric">
+            <div class="label">agents</div>
+            <div class="value" id="agent-count">—</div>
+        </div>
+        <div class="daemon-indicator" id="daemon-indicator">
+            <div class="dot"></div>
+            <span id="daemon-status">connecting…</span>
+        </div>
+    </div>
+</header>
+
+<main class="grid" id="grid">
+    <div class="empty-state">
+        Loading…
+    </div>
+</main>
+
+<footer>
+    poll interval 250ms · /agents/external · /ping · /journal/verify
+</footer>
+
+<div class="overlay" id="overlay">
+    <div class="banner">DAEMON DOWN</div>
+    <div class="sub">recovering supervised agents from registry…</div>
+</div>
+
+<script>
+'use strict';
+
+// ----- config ----------------------------------------------------------------
+const POLL_INTERVAL_MS = 250;
+const DAEMON_DOWN_THRESHOLD_MS = 1500;  // mark down after this long without ping
+
+// ----- state diff tracking ---------------------------------------------------
+// Keep the previous snapshot of every agent so we can detect:
+//   - new agent (didn't exist before)        → flash-spawn
+//   - pid changed (process was killed+respawned) → flash-respawn
+//   - restart_count went up                  → bump the counter
+const prevAgents = new Map();
+let prevAuditCount = null;
+let lastPingOkAt = Date.now();
+let daemonReportedDown = false;
+
+// ----- helpers ---------------------------------------------------------------
+function fmtUptime(ms) {
+    if (!ms || ms < 0) return '—';
+    const s = Math.floor(ms / 1000);
+    if (s < 60) return s + 's';
+    if (s < 3600) return Math.floor(s / 60) + 'm' + (s % 60) + 's';
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    return h + 'h' + m + 'm';
+}
+
+function fmtExit(agent) {
+    if (agent.exit_code !== null && agent.exit_code !== undefined) {
+        return 'code ' + agent.exit_code;
+    }
+    if (agent.signal !== null && agent.signal !== undefined) {
+        if (agent.signal === -1) return 'recovered';
+        return 'sig ' + agent.signal;
+    }
+    return '—';
+}
+
+async function fetchJson(path, timeoutMs = 1000) {
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+    try {
+        const r = await fetch(path, { signal: ctrl.signal });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return await r.json();
+    } finally {
+        clearTimeout(tid);
+    }
+}
+
+// ----- rendering -------------------------------------------------------------
+function buildCard(agent, diff) {
+    const card = document.createElement('div');
+    card.className = 'card';
+    if (diff.respawned) card.classList.add('flash-respawn');
+    if (diff.spawned) card.classList.add('flash-spawn');
+
+    const restartClass = diff.restartBumped ? 'restart-counter bumped' : 'restart-counter';
+
+    card.innerHTML = `
+        <div class="card-header">
+            <div class="card-name" title="${agent.name}">${agent.name}</div>
+            <div class="state-chip ${agent.state}">${agent.state}</div>
+        </div>
+        <div class="field-row">
+            <span class="field-label">PID</span>
+            <span class="field-value">${agent.pid ?? '—'}</span>
+        </div>
+        <div class="field-row">
+            <span class="field-label">Uptime</span>
+            <span class="field-value">${fmtUptime(agent.uptime_ms)}</span>
+        </div>
+        <div class="field-row">
+            <span class="field-label">Exit</span>
+            <span class="field-value">${agent.state === 'running' ? '—' : fmtExit(agent)}</span>
+        </div>
+        <div class="${restartClass}">
+            <span class="label">restart count</span>
+            <span><span class="count">${agent.restart_count}</span><span class="max">/${agent.max_restarts}</span></span>
+        </div>
+    `;
+    return card;
+}
+
+function render(agents) {
+    const grid = document.getElementById('grid');
+
+    if (!agents || agents.length === 0) {
+        grid.innerHTML = `
+            <div class="empty-state">
+                No supervised agents
+                <div class="hint">try: zeptort run --name foo -- /bin/sleep 60</div>
+            </div>
+        `;
+        prevAgents.clear();
+        return;
+    }
+
+    // Sort: running first, then by name
+    agents.sort((a, b) => {
+        const aRunning = a.state === 'running' ? 0 : 1;
+        const bRunning = b.state === 'running' ? 0 : 1;
+        if (aRunning !== bRunning) return aRunning - bRunning;
+        return a.name.localeCompare(b.name);
+    });
+
+    grid.innerHTML = '';
+    const seenNames = new Set();
+
+    for (const agent of agents) {
+        seenNames.add(agent.name);
+        const prev = prevAgents.get(agent.name);
+        const diff = {
+            spawned: !prev,
+            respawned: prev && prev.pid !== agent.pid && agent.pid != null,
+            restartBumped: prev && agent.restart_count > prev.restart_count,
+        };
+        grid.appendChild(buildCard(agent, diff));
+        prevAgents.set(agent.name, { ...agent });
+    }
+
+    // Drop agents that are no longer in the response
+    for (const name of [...prevAgents.keys()]) {
+        if (!seenNames.has(name)) prevAgents.delete(name);
+    }
+
+    document.getElementById('agent-count').textContent = agents.length;
+}
+
+function setDaemonStatus(up) {
+    const ind = document.getElementById('daemon-indicator');
+    const txt = document.getElementById('daemon-status');
+    const overlay = document.getElementById('overlay');
+    if (up) {
+        ind.classList.remove('down');
+        txt.textContent = 'daemon alive';
+        overlay.classList.remove('visible');
+        if (daemonReportedDown) {
+            // Daemon just came back — flash the audit counter for drama
+            document.getElementById('audit-count').classList.add('flash');
+            setTimeout(() => document.getElementById('audit-count').classList.remove('flash'), 400);
+        }
+        daemonReportedDown = false;
+    } else {
+        ind.classList.add('down');
+        txt.textContent = 'daemon down';
+        overlay.classList.add('visible');
+        daemonReportedDown = true;
+    }
+}
+
+function updateAuditCount(n) {
+    const el = document.getElementById('audit-count');
+    if (prevAuditCount !== null && n > prevAuditCount) {
+        el.classList.add('flash');
+        setTimeout(() => el.classList.remove('flash'), 400);
+    }
+    el.textContent = n;
+    prevAuditCount = n;
+}
+
+// ----- poll loop -------------------------------------------------------------
+async function pollOnce() {
+    // Ping first — fast path. If this fails, we mark daemon down.
+    let pingOk = false;
+    try {
+        await fetchJson('/api/ping', 800);
+        pingOk = true;
+        lastPingOkAt = Date.now();
+    } catch (e) {
+        // ignore — handled by the threshold check below
+    }
+
+    const ageMs = Date.now() - lastPingOkAt;
+    if (pingOk) {
+        setDaemonStatus(true);
+    } else if (ageMs > DAEMON_DOWN_THRESHOLD_MS) {
+        setDaemonStatus(false);
+    }
+
+    if (!pingOk) return;
+
+    // Daemon is alive — fetch agents and audit chain in parallel
+    try {
+        const [agents, audit] = await Promise.all([
+            fetchJson('/api/agents'),
+            fetchJson('/api/audit'),
+        ]);
+        render(agents);
+        if (audit && typeof audit.entries_checked === 'number') {
+            updateAuditCount(audit.entries_checked);
+        }
+    } catch (e) {
+        console.warn('fetch failed', e);
+    }
+}
+
+// Kick off the poll loop on next tick
+setInterval(pollOnce, POLL_INTERVAL_MS);
+pollOnce();
+</script>
+
+</body>
+</html>

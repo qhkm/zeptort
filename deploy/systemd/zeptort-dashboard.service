@@ -1,0 +1,33 @@
+[Unit]
+Description=zeptort dashboard — web UI for live demo visualization
+Documentation=https://github.com/qhkm/zeptort
+After=network-online.target zeptort.service
+Wants=network-online.target
+# We don't strictly require zeptort to be up — the dashboard's daemon-down
+# overlay shows correctly when the daemon is missing — but starting after
+# it makes the most common case (both up at boot) cleaner.
+
+[Service]
+Type=simple
+User=zeptoclaw
+Group=zeptoclaw
+WorkingDirectory=/home/zeptoclaw/zeptort/deploy/dashboard
+ExecStart=/usr/bin/python3 /home/zeptoclaw/zeptort/deploy/dashboard/serve.py 8080
+Restart=on-failure
+# RestartSec=10 (not 3) gives the kernel time to clean up TIME_WAIT
+# sockets between restart attempts. With a faster restart cadence,
+# rapid retries lose the SO_REUSEADDR race against themselves.
+RestartSec=10
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=zeptort-dashboard
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/zeptoclaw/zeptort/deploy/dashboard
+
+[Install]
+WantedBy=multi-user.target
