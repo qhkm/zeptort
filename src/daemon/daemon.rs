@@ -188,8 +188,20 @@ impl Daemon {
         self.external_processes.clone()
     }
 
-    pub fn with_config_path(self, path: PathBuf) -> Self {
-        self.managed_state.blocking_lock().config_path = Some(path);
+    pub fn with_config_path(mut self, path: PathBuf) -> Self {
+        // Construction-time mutation: we are the sole owner of this Arc so
+        // `Arc::get_mut` succeeds, and `Mutex::get_mut` bypasses the async
+        // lock entirely. This makes `with_config_path` safe to call from
+        // either sync or async contexts, unlike `blocking_lock()` which
+        // panics when invoked from inside a tokio runtime.
+        match Arc::get_mut(&mut self.managed_state) {
+            Some(state) => {
+                state.get_mut().config_path = Some(path);
+            }
+            None => {
+                warn!("managed_state already shared; config_path not set");
+            }
+        }
         self
     }
 
