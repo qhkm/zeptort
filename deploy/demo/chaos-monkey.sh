@@ -69,6 +69,48 @@ pause() {
     sleep "$secs"
 }
 
+# Strip ANSI color + cursor codes from `zeptort status` output and cap
+# line count. zeptoclaw emits a "Thinking..." spinner which lands in the
+# Recent-output section of zeptort status — useless during narration.
+show_status() {
+    local name="$1"
+    local lines="${2:-12}"
+    zeptort status "$name" 2>&1 \
+        | sed -E 's/\x1b\[[0-9;]*[mGKHJA-Za-z]//g; s/\r//g; s/  +/ /g' \
+        | grep -v 'Thinking\.\.\.' \
+        | head -"$lines"
+}
+
+# Read the State: line from `zeptort status`. Returns "missing" if no record.
+get_state() {
+    local name="$1"
+    if ! zeptort status "$name" >/dev/null 2>&1; then
+        echo "missing"
+        return
+    fi
+    zeptort status "$name" 2>/dev/null \
+        | awk -F: '/^State:/ {gsub(/ /,""); print $2; exit}'
+}
+
+# Block until the named agent's state is "exited" (or missing). Halt is
+# fire-and-forget — the watcher needs a moment to reap the child and
+# remove it from the in-memory live map. Without this wait, the next
+# `zeptort run` with the same name fails with HTTP 409 conflict.
+wait_for_exit() {
+    local name="$1"
+    local timeout="${2:-15}"
+    local i
+    for ((i = 0; i < timeout * 2; i++)); do
+        local state
+        state=$(get_state "$name")
+        if [[ "$state" == "exited" || "$state" == "missing" ]]; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+
 # ----- pre-flight ------------------------------------------------------------
 
 if ! command -v zeptort >/dev/null 2>&1; then
@@ -93,9 +135,18 @@ else
 fi
 
 # Clean any stale agent from a previous run so the demo is idempotent.
-if zeptort status "$AGENT_NAME" >/dev/null 2>&1; then
+# Halt is fire-and-forget; the next spawn fails with HTTP 409 if the
+# watcher hasn't reaped the child yet, so block until exited.
+existing_state=$(get_state "$AGENT_NAME")
+if [[ "$existing_state" != "missing" && "$existing_state" != "exited" ]]; then
     cmd "zeptort halt $AGENT_NAME  # cleanup from previous run"
     zeptort halt "$AGENT_NAME" 2>/dev/null || true
+    if wait_for_exit "$AGENT_NAME" 10; then
+        ok "prior agent reaped"
+    else
+        fail "prior agent did not exit within 10s — aborting"
+        exit 1
+    fi
 fi
 
 # ----- Act 1: spawn & verify -------------------------------------------------
@@ -113,7 +164,7 @@ zeptort run --name "$AGENT_NAME" \
 pause 2
 
 cmd "zeptort status $AGENT_NAME"
-zeptort status "$AGENT_NAME" | head -8
+show_status "$AGENT_NAME" 10
 pause 3
 
 # ----- Act 2: kill -9 once, watch it respawn ---------------------------------
@@ -141,7 +192,7 @@ fi
 pause 2
 
 cmd "zeptort status $AGENT_NAME"
-zeptort status "$AGENT_NAME" | head -10
+show_status "$AGENT_NAME" 10
 PID_AFTER=$(get_pid)
 if [[ -n "${PID_AFTER}" && "${PID_AFTER}" != "${PID_BEFORE}" ]]; then
     ok "supervisor respawned the agent with new pid = ${BOLD}${PID_AFTER}${RESET}"
@@ -167,7 +218,7 @@ for i in 1 2; do
 done
 
 cmd "zeptort status $AGENT_NAME"
-zeptort status "$AGENT_NAME" | head -10
+show_status "$AGENT_NAME" 10
 pause 3
 
 # ----- Act 4: kill the daemon itself -----------------------------------------
@@ -212,7 +263,7 @@ done
 pause 1
 
 cmd "zeptort status $AGENT_NAME"
-zeptort status "$AGENT_NAME" | head -10
+show_status "$AGENT_NAME" 10
 pause 2
 
 # ----- Act 5: audit chain ----------------------------------------------------
