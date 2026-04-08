@@ -4,6 +4,12 @@ Documentation=https://github.com/qhkm/zeptort
 After=network-online.target
 Wants=network-online.target
 
+# Restart rate-limit lives in [Unit], not [Service] (systemd >= 230).
+# If zeptort fails 5 times in 60 seconds, systemd stops trying — that's
+# almost always a config bug, not a transient fault.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
 [Service]
 Type=simple
 User=zeptoclaw
@@ -26,8 +32,6 @@ Environment=ZEPTOCLAW_PROVIDERS_NVIDIA_API_BASE=http://60.51.17.97:9999/v1
 # Restart policy. On-failure only — if we explicitly stop, stay stopped.
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=60
-StartLimitBurst=5
 
 # Graceful shutdown: send SIGTERM, wait up to 10s, then SIGKILL. zeptort's
 # own shutdown path will halt all supervised external agents in that window.
