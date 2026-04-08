@@ -1,5 +1,4 @@
 use crate::cli::client::*;
-use std::collections::HashMap;
 
 /// Entry point: fetch data from daemon and print dashboard.
 pub fn run(addr: &str, token: Option<String>, json: bool, live: bool) {
