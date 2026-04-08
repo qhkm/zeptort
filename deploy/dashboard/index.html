@@ -334,6 +334,112 @@ header {
     100% { color: var(--text); transform: scale(1); }
 }
 
+/* ---------- control bar ---------- */
+.controls {
+    display: flex;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 28px;
+    padding: 18px 20px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+}
+
+.controls .ctl-label {
+    display: flex;
+    align-items: center;
+    font-size: 10px;
+    color: var(--text-dim);
+    text-transform: uppercase;
+    letter-spacing: 1.5px;
+    margin-right: 8px;
+    padding-right: 12px;
+    border-right: 1px solid var(--border);
+}
+
+.btn {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 10px 18px;
+    border-radius: 8px;
+    font-size: 13px;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all 0.12s ease;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 140px;
+    justify-content: center;
+}
+
+.btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: var(--text-dim);
+    transform: translateY(-1px);
+}
+
+.btn:active:not(:disabled) {
+    transform: translateY(0);
+}
+
+.btn:disabled {
+    opacity: 0.4;
+    cursor: wait;
+}
+
+.btn.primary { border-color: var(--green); color: var(--green); }
+.btn.primary:hover:not(:disabled) { background: rgba(0, 255, 136, 0.08); }
+
+.btn.danger { border-color: var(--red); color: var(--red); }
+.btn.danger:hover:not(:disabled) { background: rgba(255, 51, 85, 0.08); }
+
+.btn.warn { border-color: var(--amber); color: var(--amber); }
+.btn.warn:hover:not(:disabled) { background: rgba(255, 170, 0, 0.08); }
+
+.btn.neutral { border-color: var(--blue); color: var(--blue); }
+.btn.neutral:hover:not(:disabled) { background: rgba(0, 170, 255, 0.08); }
+
+.btn.busy {
+    animation: btn-pulse 0.8s ease infinite;
+}
+
+@keyframes btn-pulse {
+    0%, 100% { opacity: 0.5; }
+    50% { opacity: 1; }
+}
+
+.toast {
+    position: fixed;
+    bottom: 32px;
+    left: 50%;
+    transform: translateX(-50%) translateY(20px);
+    padding: 12px 24px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    font-size: 13px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    color: var(--text);
+    opacity: 0;
+    pointer-events: none;
+    transition: all 0.3s ease;
+    z-index: 200;
+    max-width: 80%;
+}
+
+.toast.visible {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+}
+
+.toast.ok { border-color: var(--green); }
+.toast.err { border-color: var(--red); }
+.toast.info { border-color: var(--blue); }
+
 /* ---------- daemon-down overlay ---------- */
 .overlay {
     position: fixed;
@@ -411,11 +517,22 @@ footer {
     </div>
 </header>
 
+<section class="controls" id="controls">
+    <div class="ctl-label">chaos<br>monkey</div>
+    <button class="btn primary" data-action="spawn">🚀 Spawn</button>
+    <button class="btn danger" data-action="kill-child">💀 Kill child</button>
+    <button class="btn danger" data-action="rapid-fire">🔥 Rapid ×5</button>
+    <button class="btn warn" data-action="kill-daemon">☠️ Kill daemon</button>
+    <button class="btn neutral" data-action="halt">🛑 Halt</button>
+</section>
+
 <main class="grid" id="grid">
     <div class="empty-state">
         Loading…
     </div>
 </main>
+
+<div class="toast" id="toast"></div>
 
 <footer>
     poll interval 250ms · /agents/external · /ping · /journal/verify
@@ -623,6 +740,95 @@ async function pollOnce() {
         console.warn('fetch failed', e);
     }
 }
+
+// ----- control buttons -------------------------------------------------------
+// Each button POSTs to /api/action/* in serve.py which shells out the
+// corresponding chaos operation. The 250ms poll loop picks up the
+// state change automatically — buttons don't need to touch the grid.
+//
+// rapid-fire and kill-daemon are long (3-30s) so we disable all
+// buttons for the duration to prevent a click storm that would race
+// with the supervisor's backoff.
+const BUTTON_TIMEOUT_MS = {
+    'spawn': 5000,
+    'kill-child': 3000,
+    'rapid-fire': 20000,
+    'kill-daemon': 40000,
+    'halt': 5000,
+};
+
+let actionInFlight = false;
+
+function showToast(msg, kind = 'info', durationMs = 2500) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast visible ' + kind;
+    clearTimeout(t._hideTimer);
+    t._hideTimer = setTimeout(() => {
+        t.classList.remove('visible');
+    }, durationMs);
+}
+
+async function runAction(action, btn) {
+    if (actionInFlight) return;
+    actionInFlight = true;
+    const allBtns = document.querySelectorAll('.controls .btn');
+    allBtns.forEach(b => { b.disabled = true; });
+    btn.classList.add('busy');
+
+    const ctrl = new AbortController();
+    const timeoutMs = BUTTON_TIMEOUT_MS[action] || 5000;
+    const tid = setTimeout(() => ctrl.abort(), timeoutMs);
+
+    try {
+        const r = await fetch('/api/action/' + action, {
+            method: 'POST',
+            signal: ctrl.signal,
+        });
+        const body = await r.json().catch(() => ({}));
+        if (r.ok && body.ok !== false) {
+            showToast(formatSuccess(action, body), 'ok');
+        } else {
+            const reason = body.reason || body.stderr || body.error || ('HTTP ' + r.status);
+            showToast(`${action} failed: ${reason}`, 'err', 4000);
+        }
+    } catch (e) {
+        if (e.name === 'AbortError') {
+            showToast(`${action} timed out after ${Math.round(timeoutMs / 1000)}s`, 'err', 4000);
+        } else {
+            showToast(`${action} error: ${e.message}`, 'err', 4000);
+        }
+    } finally {
+        clearTimeout(tid);
+        btn.classList.remove('busy');
+        allBtns.forEach(b => { b.disabled = false; });
+        actionInFlight = false;
+    }
+}
+
+function formatSuccess(action, body) {
+    switch (action) {
+        case 'spawn':
+            return '🚀 agent spawned';
+        case 'kill-child':
+            return `💀 killed pid ${body.killed_pid}`;
+        case 'rapid-fire':
+            return `🔥 rapid-fire: ${body.killed?.length ?? 0}/5 kills landed`;
+        case 'kill-daemon':
+            return `☠️ daemon reborn (was pid ${body.killed_daemon_pid})`;
+        case 'halt':
+            return '🛑 halted';
+        default:
+            return 'ok';
+    }
+}
+
+document.querySelectorAll('.controls .btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const action = btn.dataset.action;
+        if (action) runAction(action, btn);
+    });
+});
 
 // Kick off the poll loop on next tick
 setInterval(pollOnce, POLL_INTERVAL_MS);
