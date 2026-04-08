@@ -29,6 +29,7 @@ fn make_manager(
         log_dir,
         2_000,
         Some("127.0.0.1:9090".into()),
+        "exponential".into(),
         sink,
     ))
 }
@@ -52,7 +53,12 @@ struct CaptureSink {
 }
 
 impl ExternalJournalSink for CaptureSink {
-    fn append(&self, entry_type: JournalEntryType, payload: Option<Vec<u8>>) {
+    fn append(
+        &self,
+        _pid: zeptort::pid::Pid,
+        entry_type: JournalEntryType,
+        payload: Option<Vec<u8>>,
+    ) {
         let value = payload
             .as_deref()
             .and_then(|b| serde_json::from_slice(b).ok())
@@ -192,11 +198,7 @@ async fn lifecycle_recovery_sweep_after_simulated_daemon_restart() {
         tokio::time::sleep(Duration::from_millis(50)).await;
         // Look up the record before dropping the manager so we have its PID
         // (so we can clean up the orphaned OS process at the end of the test).
-        let record = manager
-            .registry()
-            .get_by_name("life-5")
-            .unwrap()
-            .unwrap();
+        let record = manager.registry().get_by_name("life-5").unwrap().unwrap();
         assert_eq!(record.state, ExternalProcessState::Running);
         let pid = record.pid.unwrap();
 
@@ -217,7 +219,10 @@ async fn lifecycle_recovery_sweep_after_simulated_daemon_restart() {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         let swept = registry.sweep_active_to_exited(now_ms).unwrap();
-        assert_eq!(swept, vec!["life-5".to_string()]);
+        assert_eq!(
+            swept.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            vec!["life-5"]
+        );
         let record = registry.get_by_name("life-5").unwrap().unwrap();
         assert_eq!(record.state, ExternalProcessState::Exited);
         // Sentinel signal -1 indicates daemon-recovery cleanup.

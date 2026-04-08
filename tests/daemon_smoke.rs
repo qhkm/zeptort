@@ -10,9 +10,9 @@ use axum::http::{Request, StatusCode};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
-use zeptort::daemon::config::DaemonConfig;
-use zeptort::daemon::server::{build_router, AppState};
+use zeptort::daemon::config::{DaemonConfig, ExternalAgentsConfig};
 use zeptort::daemon::external_process::{ExternalProcessManager, ExternalProcessRegistry};
+use zeptort::daemon::server::{build_router, AppState};
 use zeptort::daemon::state::ManagedAgentState;
 use zeptort::kernel::approval_store::ApprovalStore;
 use zeptort::kernel::runtime::SchedulerRuntime;
@@ -34,6 +34,7 @@ fn setup_test_state() -> AppState {
         approval_store: ApprovalStore::new(),
         managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
         external_processes: make_test_external_processes(),
+        external_agent_defaults: ExternalAgentsConfig::default(),
         mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
         mcp_events,
         mcp_event_seq: Arc::new(AtomicU64::new(1)),
@@ -52,6 +53,7 @@ fn setup_durable_test_state() -> AppState {
         approval_store,
         managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
         external_processes: make_test_external_processes(),
+        external_agent_defaults: ExternalAgentsConfig::default(),
         mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
         mcp_events,
         mcp_event_seq: Arc::new(AtomicU64::new(1)),

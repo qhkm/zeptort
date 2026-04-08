@@ -26,6 +26,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 
 /// Restart behavior for an external process.
@@ -168,6 +169,7 @@ pub struct ExternalProcessRecord {
     pub command: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    pub env: HashMap<String, String>,
     pub state: ExternalProcessState,
     pub restart_policy: ExternalRestartPolicy,
     pub max_restarts: u32,
@@ -188,6 +190,7 @@ impl ExternalProcessRecord {
             command: spec.command.clone(),
             args: spec.args.clone(),
             cwd: spec.cwd.clone(),
+            env: spec.env.clone(),
             state: ExternalProcessState::Starting,
             restart_policy: spec.restart_policy,
             max_restarts: spec.max_restarts,
@@ -268,6 +271,7 @@ impl ExternalProcessRecord {
 ///     command          TEXT NOT NULL,
 ///     args_json        TEXT NOT NULL,
 ///     cwd              TEXT NOT NULL,
+///     env_json         TEXT NOT NULL DEFAULT '{}',
 ///     state            TEXT NOT NULL,
 ///     restart_policy   TEXT NOT NULL,
 ///     max_restarts     INTEGER NOT NULL,
@@ -307,6 +311,7 @@ impl ExternalProcessRegistry {
                 command          TEXT NOT NULL,
                 args_json        TEXT NOT NULL,
                 cwd              TEXT NOT NULL,
+                env_json         TEXT NOT NULL DEFAULT '{}',
                 state            TEXT NOT NULL,
                 restart_policy   TEXT NOT NULL,
                 max_restarts     INTEGER NOT NULL,
@@ -319,23 +324,61 @@ impl ExternalProcessRegistry {
                 log_file         TEXT NOT NULL
             );",
         )
-        .map_err(|e| format!("create external_processes table: {e}"))
+        .map_err(|e| format!("create external_processes table: {e}"))?;
+        Self::ensure_column(
+            conn,
+            "external_processes",
+            "env_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(
+        conn: &Connection,
+        table: &str,
+        column: &str,
+        definition: &str,
+    ) -> Result<(), String> {
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn
+            .prepare(&pragma)
+            .map_err(|e| format!("prepare {pragma}: {e}"))?;
+        let mut rows = stmt.query([]).map_err(|e| format!("query {pragma}: {e}"))?;
+        while let Some(row) = rows.next().map_err(|e| format!("row {pragma}: {e}"))? {
+            let existing: String = row
+                .get(1)
+                .map_err(|e| format!("column name {pragma}: {e}"))?;
+            if existing == column {
+                return Ok(());
+            }
+        }
+        drop(rows);
+        drop(stmt);
+
+        let alter = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
+        conn.execute(&alter, [])
+            .map_err(|e| format!("apply schema migration '{alter}': {e}"))?;
+        Ok(())
     }
 
     /// Insert a new record or replace an existing one with the same name.
     pub fn upsert(&self, record: &ExternalProcessRecord) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
-        let args_json = serde_json::to_string(&record.args)
-            .map_err(|e| format!("serialize args: {e}"))?;
+        let args_json =
+            serde_json::to_string(&record.args).map_err(|e| format!("serialize args: {e}"))?;
+        let env_json =
+            serde_json::to_string(&record.env).map_err(|e| format!("serialize env: {e}"))?;
         conn.execute(
             "INSERT INTO external_processes
-                (name, command, args_json, cwd, state, restart_policy, max_restarts,
+                (name, command, args_json, cwd, env_json, state, restart_policy, max_restarts,
                  restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
              ON CONFLICT(name) DO UPDATE SET
                 command        = excluded.command,
                 args_json      = excluded.args_json,
                 cwd            = excluded.cwd,
+                env_json       = excluded.env_json,
                 state          = excluded.state,
                 restart_policy = excluded.restart_policy,
                 max_restarts   = excluded.max_restarts,
@@ -351,6 +394,7 @@ impl ExternalProcessRegistry {
                 record.command,
                 args_json,
                 record.cwd.to_string_lossy(),
+                env_json,
                 record.state.as_str(),
                 record.restart_policy.to_string(),
                 record.max_restarts,
@@ -372,7 +416,7 @@ impl ExternalProcessRegistry {
         let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, command, args_json, cwd, state, restart_policy, max_restarts,
+                "SELECT name, command, args_json, cwd, env_json, state, restart_policy, max_restarts,
                         restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file
                  FROM external_processes WHERE name = ?1",
             )
@@ -392,7 +436,7 @@ impl ExternalProcessRegistry {
         let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
         let mut stmt = conn
             .prepare(
-                "SELECT name, command, args_json, cwd, state, restart_policy, max_restarts,
+                "SELECT name, command, args_json, cwd, env_json, state, restart_policy, max_restarts,
                         restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file
                  FROM external_processes ORDER BY name",
             )
@@ -409,7 +453,10 @@ impl ExternalProcessRegistry {
     pub fn delete(&self, name: &str) -> Result<bool, String> {
         let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
         let n = conn
-            .execute("DELETE FROM external_processes WHERE name = ?1", params![name])
+            .execute(
+                "DELETE FROM external_processes WHERE name = ?1",
+                params![name],
+            )
             .map_err(|e| format!("delete external process: {e}"))?;
         Ok(n > 0)
     }
@@ -417,36 +464,44 @@ impl ExternalProcessRegistry {
     /// Recovery sweep: any record currently marked as `Starting`, `Running`,
     /// or `Halting` is treated as orphaned (its child PID is no longer
     /// reachable) and force-marked as `Exited` with a daemon-recovery signal.
-    /// Returns the names of records that were swept.
-    pub fn sweep_active_to_exited(&self, now_ms: u64) -> Result<Vec<String>, String> {
+    /// Returns the updated records that were swept.
+    pub fn sweep_active_to_exited(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<ExternalProcessRecord>, String> {
         let conn = self.conn.lock().map_err(|_| "registry lock poisoned")?;
-        // Use a sentinel signal value to mark daemon-recovery cleanup distinct
-        // from real signal-kills. We use -1 (not a valid POSIX signal number).
         const RECOVERY_SIGNAL: i32 = -1;
         let mut stmt = conn
             .prepare(
-                "SELECT name FROM external_processes
+                "SELECT name, command, args_json, cwd, env_json, state, restart_policy, max_restarts,
+                        restart_count, pid, started_at_ms, exited_at_ms, exit_code, signal, log_file
+                 FROM external_processes
                  WHERE state IN ('starting', 'running', 'halting')",
             )
             .map_err(|e| format!("prepare sweep query: {e}"))?;
         let mut rows = stmt.query([]).map_err(|e| format!("sweep query: {e}"))?;
-        let mut names = Vec::new();
+        let mut records = Vec::new();
         while let Some(row) = rows.next().map_err(|e| format!("sweep row: {e}"))? {
-            let name: String = row.get(0).map_err(|e| format!("sweep get name: {e}"))?;
-            names.push(name);
+            records.push(row_to_record(row)?);
         }
         drop(rows);
         drop(stmt);
-        for name in &names {
+        for record in &mut records {
+            record.mark_exited(record.exit_code, Some(RECOVERY_SIGNAL), now_ms);
             conn.execute(
                 "UPDATE external_processes
-                 SET state = 'exited', exited_at_ms = ?1, signal = ?2
-                 WHERE name = ?3",
-                params![now_ms as i64, RECOVERY_SIGNAL, name],
+                 SET state = ?1, exited_at_ms = ?2, signal = ?3
+                 WHERE name = ?4",
+                params![
+                    record.state.as_str(),
+                    record.exited_at_ms.map(|v| v as i64),
+                    record.signal,
+                    record.name
+                ],
             )
             .map_err(|e| format!("sweep update: {e}"))?;
         }
-        Ok(names)
+        Ok(records)
     }
 }
 
@@ -486,9 +541,22 @@ pub struct SpawnOutcome {
 pub trait ExternalJournalSink: Send + Sync {
     fn append(
         &self,
+        pid: crate::pid::Pid,
         entry_type: crate::durability::journal::JournalEntryType,
         payload: Option<Vec<u8>>,
     );
+}
+
+pub fn journal_pid_for_name(name: &str) -> crate::pid::Pid {
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    let digest = hasher.finalize();
+    let mut raw = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    raw |= 1u64 << 63;
+    if raw == 0 {
+        raw = 1u64 << 63;
+    }
+    crate::pid::Pid::from_raw(raw)
 }
 
 /// No-op sink: drops all journal entries. Used by tests that don't care
@@ -498,6 +566,7 @@ pub struct NullJournalSink;
 impl ExternalJournalSink for NullJournalSink {
     fn append(
         &self,
+        _pid: crate::pid::Pid,
         _entry_type: crate::durability::journal::JournalEntryType,
         _payload: Option<Vec<u8>>,
     ) {
@@ -516,6 +585,7 @@ pub struct ExternalProcessManager {
     log_dir: PathBuf,
     grace_ms: u64,
     daemon_addr: Option<String>,
+    default_backoff: String,
     journal_sink: Arc<dyn ExternalJournalSink>,
 }
 
@@ -533,6 +603,7 @@ impl ExternalProcessManager {
             log_dir,
             grace_ms,
             daemon_addr,
+            "exponential".into(),
             Arc::new(NullJournalSink),
         )
     }
@@ -546,6 +617,7 @@ impl ExternalProcessManager {
         log_dir: PathBuf,
         grace_ms: u64,
         daemon_addr: Option<String>,
+        default_backoff: String,
         journal_sink: Arc<dyn ExternalJournalSink>,
     ) -> Self {
         Self {
@@ -554,6 +626,7 @@ impl ExternalProcessManager {
             log_dir,
             grace_ms,
             daemon_addr,
+            default_backoff,
             journal_sink,
         }
     }
@@ -566,6 +639,10 @@ impl ExternalProcessManager {
     /// Configured graceful shutdown grace period in milliseconds.
     pub fn grace_ms(&self) -> u64 {
         self.grace_ms
+    }
+
+    pub fn default_backoff(&self) -> &str {
+        &self.default_backoff
     }
 
     /// Expand `~/` prefix in the configured log directory to the user's
@@ -631,6 +708,7 @@ impl ExternalProcessManager {
             "max_restarts": spec.max_restarts,
         });
         self.journal_sink.append(
+            journal_pid_for_name(&spec.name),
             crate::durability::journal::JournalEntryType::ProcessSpawned,
             Some(serde_json::to_vec(&spawn_payload).unwrap_or_default()),
         );
@@ -645,12 +723,87 @@ impl ExternalProcessManager {
             log_file: log_file_path.clone(),
             grace_ms: self.grace_ms,
             daemon_addr: self.daemon_addr.clone(),
+            backoff_strategy: self.default_backoff.clone(),
             journal_sink: self.journal_sink.clone(),
         };
         tokio::spawn(watch_and_supervise(child, halt_rx, watcher_ctx));
 
         Ok(SpawnOutcome {
             name: spec.name,
+            pid,
+            log_file: log_file_path,
+        })
+    }
+
+    pub async fn respawn_recovered(
+        &self,
+        mut record: ExternalProcessRecord,
+    ) -> Result<SpawnOutcome, String> {
+        {
+            let live = self.live.lock().await;
+            if live.contains_key(&record.name) {
+                return Err(format!("agent '{}' is already running", record.name));
+            }
+        }
+
+        let spec = ExternalProcessSpec {
+            name: record.name.clone(),
+            command: record.command.clone(),
+            args: record.args.clone(),
+            cwd: record.cwd.clone(),
+            restart_policy: record.restart_policy,
+            max_restarts: record.max_restarts,
+            env: record.env.clone(),
+        };
+        spec.validate()?;
+
+        record.prepare_restart();
+        self.registry.upsert(&record)?;
+        let backoff = restart_backoff(&self.default_backoff, record.restart_count);
+        if !backoff.is_zero() {
+            tokio::time::sleep(backoff).await;
+        }
+
+        let log_file_path = record.log_file.clone();
+        let (child, pid) = spawn_os_child(&spec, &log_file_path, self.daemon_addr.as_deref())?;
+        let started_at = current_millis();
+        record.mark_running(pid, started_at);
+        self.registry.upsert(&record)?;
+
+        let (halt_tx, halt_rx) = tokio::sync::mpsc::channel::<HaltKind>(1);
+        {
+            let mut live = self.live.lock().await;
+            live.insert(record.name.clone(), LiveChild { pid, halt_tx });
+        }
+
+        let restart_payload = serde_json::json!({
+            "event": "external_restart",
+            "name": record.name,
+            "new_pid": pid,
+            "restart_count": record.restart_count,
+            "restarted_at_ms": started_at,
+            "reason": "daemon_recovery",
+        });
+        self.journal_sink.append(
+            journal_pid_for_name(&spec.name),
+            crate::durability::journal::JournalEntryType::ChildRestarted,
+            Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
+        );
+
+        let watcher_ctx = WatcherContext {
+            registry: self.registry.clone(),
+            live: self.live.clone(),
+            spec,
+            log_file: log_file_path.clone(),
+            grace_ms: self.grace_ms,
+            daemon_addr: self.daemon_addr.clone(),
+            backoff_strategy: self.default_backoff.clone(),
+            journal_sink: self.journal_sink.clone(),
+        };
+        tokio::spawn(watch_and_supervise(child, halt_rx, watcher_ctx));
+
+        Ok(SpawnOutcome {
+            name: record.name,
             pid,
             log_file: log_file_path,
         })
@@ -718,6 +871,7 @@ impl ExternalProcessManager {
             "requested_at_ms": current_millis(),
         });
         self.journal_sink.append(
+            journal_pid_for_name(name),
             crate::durability::journal::JournalEntryType::MessageReceived,
             Some(serde_json::to_vec(&payload).unwrap_or_default()),
         );
@@ -758,6 +912,7 @@ struct WatcherContext {
     log_file: PathBuf,
     grace_ms: u64,
     daemon_addr: Option<String>,
+    backoff_strategy: String,
     journal_sink: Arc<dyn ExternalJournalSink>,
 }
 
@@ -853,11 +1008,19 @@ fn extract_exit(status: std::io::Result<std::process::ExitStatus>) -> (Option<i3
 }
 
 /// Exponential backoff: 100ms * 2^n, capped at 30s.
-fn restart_backoff(restart_count: u32) -> std::time::Duration {
-    let base_ms: u64 = 100;
-    let factor: u64 = 1u64.checked_shl(restart_count.min(20)).unwrap_or(u64::MAX);
-    let total_ms = base_ms.saturating_mul(factor).min(30_000);
-    std::time::Duration::from_millis(total_ms)
+fn restart_backoff(strategy: &str, restart_count: u32) -> std::time::Duration {
+    match strategy {
+        "immediate" => std::time::Duration::from_millis(0),
+        "linear" => std::time::Duration::from_millis(
+            (restart_count as u64 + 1).saturating_mul(1_000).min(30_000),
+        ),
+        _ => {
+            let base_ms: u64 = 100;
+            let factor: u64 = 1u64.checked_shl(restart_count.min(20)).unwrap_or(u64::MAX);
+            let total_ms = base_ms.saturating_mul(factor).min(30_000);
+            std::time::Duration::from_millis(total_ms)
+        }
+    }
 }
 
 /// Top-level watcher task. Owns the child until it exits and is no longer
@@ -907,6 +1070,7 @@ async fn watch_and_supervise(
             "restart_count": record_after_exit.as_ref().map(|r| r.restart_count).unwrap_or(0),
         });
         ctx.journal_sink.append(
+            journal_pid_for_name(&name),
             crate::durability::journal::JournalEntryType::ProcessExited,
             Some(serde_json::to_vec(&exit_payload).unwrap_or_default()),
         );
@@ -940,7 +1104,7 @@ async fn watch_and_supervise(
         if let Err(e) = ctx.registry.upsert(&prepared) {
             tracing::warn!(name = %name, error = %e, "failed to persist prepare_restart");
         }
-        let backoff = restart_backoff(prepared.restart_count);
+        let backoff = restart_backoff(&ctx.backoff_strategy, prepared.restart_count);
         tracing::info!(
             name = %name,
             restart_count = prepared.restart_count,
@@ -966,6 +1130,7 @@ async fn watch_and_supervise(
                     "restarted_at_ms": started_at,
                 });
                 ctx.journal_sink.append(
+                    journal_pid_for_name(&name),
                     crate::durability::journal::JournalEntryType::ChildRestarted,
                     Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
                 );
@@ -1017,19 +1182,25 @@ fn current_millis() -> u64 {
 fn row_to_record(row: &rusqlite::Row<'_>) -> Result<ExternalProcessRecord, String> {
     let name: String = row.get("name").map_err(|e| format!("name: {e}"))?;
     let command: String = row.get("command").map_err(|e| format!("command: {e}"))?;
-    let args_json: String = row.get("args_json").map_err(|e| format!("args_json: {e}"))?;
+    let args_json: String = row
+        .get("args_json")
+        .map_err(|e| format!("args_json: {e}"))?;
     let args: Vec<String> =
         serde_json::from_str(&args_json).map_err(|e| format!("decode args: {e}"))?;
     let cwd: String = row.get("cwd").map_err(|e| format!("cwd: {e}"))?;
+    let env_json: String = row.get("env_json").map_err(|e| format!("env_json: {e}"))?;
+    let env: HashMap<String, String> =
+        serde_json::from_str(&env_json).map_err(|e| format!("decode env: {e}"))?;
     let state_str: String = row.get("state").map_err(|e| format!("state: {e}"))?;
     let state = ExternalProcessState::from_str(&state_str)
         .ok_or_else(|| format!("unknown state '{state_str}'"))?;
     let policy_str: String = row
         .get("restart_policy")
         .map_err(|e| format!("restart_policy: {e}"))?;
-    let restart_policy: ExternalRestartPolicy =
-        policy_str.parse().map_err(|e: String| e)?;
-    let max_restarts: u32 = row.get("max_restarts").map_err(|e| format!("max_restarts: {e}"))?;
+    let restart_policy: ExternalRestartPolicy = policy_str.parse().map_err(|e: String| e)?;
+    let max_restarts: u32 = row
+        .get("max_restarts")
+        .map_err(|e| format!("max_restarts: {e}"))?;
     let restart_count: u32 = row
         .get("restart_count")
         .map_err(|e| format!("restart_count: {e}"))?;
@@ -1040,7 +1211,9 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> Result<ExternalProcessRecord, Strin
     let exited_at_ms: Option<i64> = row
         .get("exited_at_ms")
         .map_err(|e| format!("exited_at_ms: {e}"))?;
-    let exit_code: Option<i32> = row.get("exit_code").map_err(|e| format!("exit_code: {e}"))?;
+    let exit_code: Option<i32> = row
+        .get("exit_code")
+        .map_err(|e| format!("exit_code: {e}"))?;
     let signal: Option<i32> = row.get("signal").map_err(|e| format!("signal: {e}"))?;
     let log_file: String = row.get("log_file").map_err(|e| format!("log_file: {e}"))?;
     Ok(ExternalProcessRecord {
@@ -1048,6 +1221,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> Result<ExternalProcessRecord, Strin
         command,
         args,
         cwd: PathBuf::from(cwd),
+        env,
         state,
         restart_policy,
         max_restarts,
@@ -1356,14 +1530,20 @@ mod tests {
     #[derive(Default)]
     struct CapturingSink {
         events: std::sync::Mutex<
-            Vec<(crate::durability::journal::JournalEntryType, serde_json::Value)>,
+            Vec<(
+                crate::durability::journal::JournalEntryType,
+                serde_json::Value,
+            )>,
         >,
     }
 
     impl CapturingSink {
         fn snapshot(
             &self,
-        ) -> Vec<(crate::durability::journal::JournalEntryType, serde_json::Value)> {
+        ) -> Vec<(
+            crate::durability::journal::JournalEntryType,
+            serde_json::Value,
+        )> {
             self.events.lock().unwrap().clone()
         }
     }
@@ -1371,6 +1551,7 @@ mod tests {
     impl ExternalJournalSink for CapturingSink {
         fn append(
             &self,
+            _pid: crate::pid::Pid,
             entry_type: crate::durability::journal::JournalEntryType,
             payload: Option<Vec<u8>>,
         ) {
@@ -1392,6 +1573,7 @@ mod tests {
             log_dir,
             5_000,
             None,
+            "exponential".into(),
             sink.clone(),
         ));
         (manager, sink)
@@ -1729,16 +1911,39 @@ mod tests {
 
     #[test]
     fn restart_backoff_is_exponential_capped() {
-        assert_eq!(restart_backoff(0), std::time::Duration::from_millis(100));
-        assert_eq!(restart_backoff(1), std::time::Duration::from_millis(200));
-        assert_eq!(restart_backoff(2), std::time::Duration::from_millis(400));
-        assert_eq!(restart_backoff(3), std::time::Duration::from_millis(800));
+        assert_eq!(
+            restart_backoff("exponential", 0),
+            std::time::Duration::from_millis(100)
+        );
+        assert_eq!(
+            restart_backoff("exponential", 1),
+            std::time::Duration::from_millis(200)
+        );
+        assert_eq!(
+            restart_backoff("exponential", 2),
+            std::time::Duration::from_millis(400)
+        );
+        assert_eq!(
+            restart_backoff("exponential", 3),
+            std::time::Duration::from_millis(800)
+        );
         // 100ms * 2^9 = 51200ms, capped to 30000ms
-        assert_eq!(restart_backoff(9), std::time::Duration::from_millis(30_000));
+        assert_eq!(
+            restart_backoff("exponential", 9),
+            std::time::Duration::from_millis(30_000)
+        );
         // Very large value: still capped, no overflow
         assert_eq!(
-            restart_backoff(100),
+            restart_backoff("exponential", 100),
             std::time::Duration::from_millis(30_000)
+        );
+        assert_eq!(
+            restart_backoff("linear", 2),
+            std::time::Duration::from_millis(3_000)
+        );
+        assert_eq!(
+            restart_backoff("immediate", 10),
+            std::time::Duration::from_millis(0)
         );
     }
 
@@ -1848,9 +2053,9 @@ mod tests {
         reg.upsert(&starting).unwrap();
 
         let swept = reg.sweep_active_to_exited(9999).unwrap();
-        let mut swept_sorted = swept.clone();
-        swept_sorted.sort();
-        assert_eq!(swept_sorted, vec!["halting", "running", "starting"]);
+        let mut swept_names = swept.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        swept_names.sort();
+        assert_eq!(swept_names, vec!["halting", "running", "starting"]);
 
         // Already-exited record untouched.
         let still_exited = reg.get_by_name("exited").unwrap().unwrap();

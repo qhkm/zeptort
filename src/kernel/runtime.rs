@@ -1182,6 +1182,7 @@ impl SchedulerRuntime {
     /// enabled or the underlying journal append failed.
     pub fn append_external_journal_entry(
         &self,
+        pid: Pid,
         entry_type: crate::durability::journal::JournalEntryType,
         payload: Option<Vec<u8>>,
     ) -> Result<i64, String> {
@@ -1189,8 +1190,7 @@ impl SchedulerRuntime {
             .turn_executor
             .as_ref()
             .ok_or_else(|| "durability is not enabled".to_string())?;
-        let entry =
-            crate::durability::journal::JournalEntry::new(Pid::from_raw(0), entry_type, payload);
+        let entry = crate::durability::journal::JournalEntry::new(pid, entry_type, payload);
         executor
             .journal()
             .append(&entry)

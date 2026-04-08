@@ -1378,6 +1378,7 @@ mod tests {
             approval_store,
             managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
             external_processes,
+            external_agent_defaults: crate::daemon::config::ExternalAgentsConfig::default(),
             mcp_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mcp_events,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),

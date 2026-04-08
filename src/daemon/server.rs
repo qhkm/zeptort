@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::core::message::Envelope;
-use crate::daemon::config::{AgentConfig, AgentType, DaemonConfig};
+use crate::daemon::config::{AgentConfig, AgentType, DaemonConfig, ExternalAgentsConfig};
 use crate::daemon::external_process::ExternalProcessManager;
 use crate::daemon::factory::{build_behavior, validate_runtime_dependencies};
 use crate::daemon::mcp;
@@ -67,6 +67,7 @@ pub struct AppState {
     pub approval_store: ApprovalStore,
     pub managed_state: SharedManagedAgentState,
     pub external_processes: Arc<ExternalProcessManager>,
+    pub external_agent_defaults: ExternalAgentsConfig,
     pub mcp_sessions: Arc<Mutex<HashMap<String, McpSessionState>>>,
     pub mcp_events: tokio::sync::broadcast::Sender<mcp::McpEventFrame>,
     pub mcp_event_seq: Arc<AtomicU64>,
@@ -630,8 +631,14 @@ async fn spawn_external_agent(
     body: Result<Json<ExternalSpawnBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<ExternalSpawnResponse> {
     let Json(body) = body.map_err(|e| ApiError::new("bad_request", e.to_string()))?;
+    let default_policy = state
+        .external_agent_defaults
+        .default_restart_policy
+        .as_str();
     let policy = match body.restart_policy.as_deref() {
-        None | Some("") => crate::daemon::external_process::ExternalRestartPolicy::OnFailure,
+        None | Some("") => default_policy
+            .parse()
+            .map_err(|e: String| ApiError::new("bad_request", e))?,
         Some(other) => other
             .parse()
             .map_err(|e: String| ApiError::new("bad_request", e))?,
@@ -648,7 +655,9 @@ async fn spawn_external_agent(
         args: body.args,
         cwd,
         restart_policy: policy,
-        max_restarts: body.max_restarts.unwrap_or(3),
+        max_restarts: body
+            .max_restarts
+            .unwrap_or(state.external_agent_defaults.default_max_restarts),
         env: body.env.unwrap_or_default(),
     };
     let outcome = state
@@ -780,6 +789,7 @@ mod tests {
             approval_store: ApprovalStore::new(),
             managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
             external_processes: make_test_external_processes(),
+            external_agent_defaults: ExternalAgentsConfig::default(),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_events,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),
@@ -798,6 +808,7 @@ mod tests {
             approval_store,
             managed_state: Arc::new(Mutex::new(ManagedAgentState::default())),
             external_processes: make_test_external_processes(),
+            external_agent_defaults: ExternalAgentsConfig::default(),
             mcp_sessions: Arc::new(Mutex::new(HashMap::new())),
             mcp_events,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),
@@ -1444,12 +1455,7 @@ auto_start = true
     async fn test_ping_returns_alive() {
         let app = build_router(make_state());
         let resp = app
-            .oneshot(
-                Request::builder()
-                    .uri("/ping")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(Request::builder().uri("/ping").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1518,6 +1524,44 @@ auto_start = true
         let list: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let items = list.as_array().unwrap();
         assert!(items.iter().any(|item| item["name"] == "http-spawn-test"));
+    }
+
+    #[tokio::test]
+    async fn test_external_spawn_uses_config_defaults_when_request_omits_them() {
+        let mut state = make_state();
+        state.external_agent_defaults.default_restart_policy = "never".into();
+        state.external_agent_defaults.default_max_restarts = 7;
+        let app = build_router(state.clone());
+
+        let body = serde_json::json!({
+            "name": "http-defaults-test",
+            "command": "/bin/echo",
+            "args": ["wrapped"]
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/agents/external")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let record = state
+            .external_processes
+            .registry()
+            .get_by_name("http-defaults-test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record.restart_policy,
+            crate::daemon::external_process::ExternalRestartPolicy::Never
+        );
+        assert_eq!(record.max_restarts, 7);
     }
 
     #[tokio::test]

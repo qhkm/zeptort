@@ -7,7 +7,7 @@ use tracing::{info, warn};
 
 use crate::daemon::config::DaemonConfig;
 use crate::daemon::external_process::{
-    ExternalJournalSink, ExternalProcessManager, ExternalProcessRegistry,
+    journal_pid_for_name, ExternalJournalSink, ExternalProcessManager, ExternalProcessRegistry,
 };
 use crate::daemon::factory::build_behavior;
 use crate::daemon::mcp;
@@ -36,10 +36,9 @@ fn derive_external_registry_path(db_path: &str) -> String {
         (None, _) => "external.db".into(),
     };
     match parent {
-        Some(parent) if !parent.as_os_str().is_empty() => parent
-            .join(new_name)
-            .to_string_lossy()
-            .into_owned(),
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join(new_name).to_string_lossy().into_owned()
+        }
         _ => new_name,
     }
 }
@@ -80,7 +79,7 @@ struct RuntimeJournalSink {
 }
 
 impl ExternalJournalSink for RuntimeJournalSink {
-    fn append(&self, entry_type: JournalEntryType, payload: Option<Vec<u8>>) {
+    fn append(&self, pid: crate::pid::Pid, entry_type: JournalEntryType, payload: Option<Vec<u8>>) {
         // Try to use a tokio runtime handle if we're in one. If we are,
         // block_in_place + block_on the lock acquisition. Otherwise (e.g.
         // in tests using Tokio's current_thread runtime where block_in_place
@@ -90,13 +89,15 @@ impl ExternalJournalSink for RuntimeJournalSink {
                 let runtime_arc = self.runtime.clone();
                 handle.spawn(async move {
                     let rt = runtime_arc.lock().await;
-                    if let Err(e) = rt.append_external_journal_entry(entry_type, payload) {
+                    if let Err(e) = rt.append_external_journal_entry(pid, entry_type, payload) {
                         tracing::warn!(error = %e, "external journal append failed");
                     }
                 });
             }
             Err(_) => {
-                tracing::warn!("RuntimeJournalSink::append called outside a tokio runtime; dropping entry");
+                tracing::warn!(
+                    "RuntimeJournalSink::append called outside a tokio runtime; dropping entry"
+                );
             }
         }
     }
@@ -168,6 +169,7 @@ impl Daemon {
             log_dir,
             grace_ms,
             daemon_addr,
+            config.external_agents.default_backoff.clone(),
             journal_sink,
         ));
 
@@ -241,11 +243,46 @@ impl Daemon {
             .sweep_active_to_exited(now_ms)
         {
             Ok(swept) if !swept.is_empty() => {
+                {
+                    let rt = self.runtime.lock().await;
+                    for record in &swept {
+                        let payload = serde_json::json!({
+                            "event": "external_exit",
+                            "name": record.name,
+                            "exit_code": record.exit_code,
+                            "signal": record.signal,
+                            "exited_at_ms": record.exited_at_ms,
+                            "restart_count": record.restart_count,
+                            "reason": "daemon_recovery",
+                        });
+                        if let Err(e) = rt.append_external_journal_entry(
+                            journal_pid_for_name(&record.name),
+                            JournalEntryType::ProcessExited,
+                            Some(serde_json::to_vec(&payload).unwrap_or_default()),
+                        ) {
+                            warn!(name = %record.name, error = %e, "failed to journal recovery exit");
+                        }
+                    }
+                }
                 info!(
                     swept_count = swept.len(),
-                    swept_names = ?swept,
+                    swept_names = ?swept.iter().map(|r| r.name.clone()).collect::<Vec<_>>(),
                     "swept orphaned external process records to Exited (daemon recovery)"
                 );
+                for record in swept {
+                    if !record.restart_policy.should_restart(record.exit_code)
+                        || record.restart_exhausted()
+                    {
+                        continue;
+                    }
+                    if let Err(e) = self
+                        .external_processes
+                        .respawn_recovered(record.clone())
+                        .await
+                    {
+                        warn!(name = %record.name, error = %e, "failed to restart recovered external process");
+                    }
+                }
             }
             Ok(_) => {}
             Err(e) => {
@@ -260,6 +297,7 @@ impl Daemon {
             approval_store: self.approval_store.clone(),
             managed_state: self.managed_state.clone(),
             external_processes: self.external_processes.clone(),
+            external_agent_defaults: self.config.external_agents.clone(),
             mcp_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
             mcp_events: tokio::sync::broadcast::channel(128).0,
             mcp_event_seq: Arc::new(AtomicU64::new(1)),
