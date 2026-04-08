@@ -22,6 +22,11 @@ pub fn run(
     let mut iter = command_and_args.into_iter();
     let command = iter.next().unwrap();
     let args: Vec<String> = iter.collect();
+    let cwd = cwd.or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .map(|path| path.to_string_lossy().into_owned())
+    });
 
     let client = DaemonClient::new(addr, token);
     let req = ExternalSpawnRequest {

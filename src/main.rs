@@ -30,7 +30,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Top {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -46,7 +46,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Audit {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -56,7 +56,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Run {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -81,7 +81,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Status {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -93,7 +93,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Halt {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -105,7 +105,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Kill {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -118,7 +118,7 @@ enum Command {
     #[cfg(feature = "cli")]
     Ping {
         /// Daemon address (host:port)
-        #[arg(long, default_value = "127.0.0.1:9090")]
+        #[arg(long, env = "ZEPTORT_ADDR", default_value = "127.0.0.1:9090")]
         addr: String,
         /// Bearer token for authentication
         #[arg(long, env = "ZEPTORT_TOKEN")]
@@ -179,7 +179,12 @@ fn main() {
             }
         }
         #[cfg(feature = "cli")]
-        Command::Top { addr, token, json, live } => {
+        Command::Top {
+            addr,
+            token,
+            json,
+            live,
+        } => {
             zeptort::cli::top::run(&addr, token, json, live);
         }
         #[cfg(feature = "cli")]
