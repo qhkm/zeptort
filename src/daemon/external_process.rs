@@ -957,16 +957,19 @@ fn spawn_os_child(
 }
 
 /// Wait for one of: child exit, halt request. On halt, send the appropriate
-/// signal and wait for the child to actually exit. Returns the exit status.
+/// signal and wait for the child to actually exit. Returns the exit status
+/// plus a `halted` flag indicating whether the exit was triggered by an
+/// operator halt request (in which case the supervisor should NOT restart,
+/// regardless of the configured restart policy).
 async fn run_until_exit(
     child: &mut tokio::process::Child,
     halt_rx: &mut tokio::sync::mpsc::Receiver<HaltKind>,
     grace_ms: u64,
-) -> std::io::Result<std::process::ExitStatus> {
+) -> (std::io::Result<std::process::ExitStatus>, bool) {
     let pid = child.id();
     loop {
         tokio::select! {
-            res = child.wait() => return res,
+            res = child.wait() => return (res, false),
             Some(kind) = halt_rx.recv() => {
                 match kind {
                     HaltKind::Graceful => {
@@ -975,14 +978,18 @@ async fn run_until_exit(
                         }
                         let grace = std::time::Duration::from_millis(grace_ms);
                         tokio::select! {
-                            res = child.wait() => return res,
+                            res = child.wait() => return (res, true),
                             _ = tokio::time::sleep(grace) => {
                                 let _ = child.start_kill();
+                                let res = child.wait().await;
+                                return (res, true);
                             }
                         }
                     }
                     HaltKind::Immediate => {
                         let _ = child.start_kill();
+                        let res = child.wait().await;
+                        return (res, true);
                     }
                 }
             }
@@ -1037,7 +1044,7 @@ async fn watch_and_supervise(
     let name = ctx.spec.name.clone();
 
     loop {
-        let exit_status = run_until_exit(&mut child, &mut halt_rx, ctx.grace_ms).await;
+        let (exit_status, halted) = run_until_exit(&mut child, &mut halt_rx, ctx.grace_ms).await;
         let now_ms = current_millis();
         let (exit_code, signal) = extract_exit(exit_status);
 
@@ -1075,8 +1082,16 @@ async fn watch_and_supervise(
             Some(serde_json::to_vec(&exit_payload).unwrap_or_default()),
         );
 
-        // Decide whether to restart.
-        let should_restart = ctx.spec.restart_policy.should_restart(exit_code);
+        // Decide whether to restart. An operator halt is terminal regardless
+        // of the configured restart policy — otherwise `zeptort halt` on an
+        // agent with `--restart always` is silently ignored: the child dies
+        // from SIGTERM, the watcher sees the exit, the policy says "always
+        // restart", and the supervisor respawns, burning through the restart
+        // budget until it eventually exhausts. Caught during live-demo
+        // rehearsal on the Pi when the chaos-monkey script's final halt
+        // drove restart_count from 4 to 10 before the supervisor gave up.
+        let should_restart =
+            !halted && ctx.spec.restart_policy.should_restart(exit_code);
         let exhausted = record_after_exit
             .as_ref()
             .map(|r| r.restart_exhausted())
@@ -1084,12 +1099,18 @@ async fn watch_and_supervise(
 
         if !should_restart || exhausted {
             // Terminal exit. Remove the live entry and end the watcher task.
-            if exhausted && should_restart {
+            if exhausted && !halted && ctx.spec.restart_policy.should_restart(exit_code) {
                 tracing::warn!(
                     name = %name,
                     restart_count = record_after_exit.as_ref().map(|r| r.restart_count).unwrap_or(0),
                     max = ctx.spec.max_restarts,
                     "external process exhausted restart budget; giving up"
+                );
+            }
+            if halted {
+                tracing::info!(
+                    name = %name,
+                    "external process terminated by operator halt; not restarting"
                 );
             }
             let mut live = ctx.live.lock().await;
