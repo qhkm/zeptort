@@ -95,26 +95,26 @@ async fn main() {
 
 **Step 5: Build to verify it compiles**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo build`
+Run: `cd . && cargo build`
 Expected: compiles, `target/debug/zeptort` binary exists
 
 **Step 6: Verify CLI works**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo run -- --help`
+Run: `cd . && cargo run -- --help`
 Expected: Shows help with `daemon` and `check` subcommands
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo run -- daemon --help`
+Run: `cd . && cargo run -- daemon --help`
 Expected: Shows `-c/--config` option
 
 **Step 7: Verify tests still pass**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test --lib 2>&1 | tail -3`
+Run: `cd . && cargo test --lib 2>&1 | tail -3`
 Expected: 446 passed, 0 failed
 
 **Step 8: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add Cargo.toml src/main.rs src/daemon/mod.rs src/lib.rs
 git commit -m "feat(daemon): add CLI entry point with clap — daemon and check subcommands"
 ```
@@ -440,13 +440,13 @@ pub mod config;
 
 **Step 4: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test daemon::config --lib`
+Run: `cd . && cargo test daemon::config --lib`
 Expected: 7 tests pass
 
 **Step 5: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/config.rs src/daemon/mod.rs
 git commit -m "feat(daemon): TOML config parsing with validation for 4 agent types"
 ```
@@ -738,13 +738,13 @@ pub mod config;
 
 **Step 4: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test daemon::behaviors::llm_agent --lib`
+Run: `cd . && cargo test daemon::behaviors::llm_agent --lib`
 Expected: 5 tests pass
 
 **Step 5: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/behaviors/ src/daemon/mod.rs
 git commit -m "feat(daemon): LlmAgent behavior — multi-turn LLM via effects"
 ```
@@ -897,13 +897,13 @@ mod tests {
 
 **Step 2: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test daemon::behaviors::http_webhook --lib`
+Run: `cd . && cargo test daemon::behaviors::http_webhook --lib`
 Expected: 2 tests pass
 
 **Step 3: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/behaviors/http_webhook.rs
 git commit -m "feat(daemon): HttpWebhook behavior — forwards messages to HTTP endpoints"
 ```
@@ -1120,13 +1120,13 @@ mod tests {
 
 **Step 2: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test daemon::behaviors::cron --lib`
+Run: `cd . && cargo test daemon::behaviors::cron --lib`
 Expected: 3 tests pass
 
 **Step 3: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/behaviors/cron.rs
 git commit -m "feat(daemon): CronAgent behavior — timer-triggered LLM or HTTP actions"
 ```
@@ -1289,13 +1289,13 @@ Note: `ctx.send_text_named()` may not exist yet on `TurnContext`. If not, the pi
 
 **Step 2: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test daemon::behaviors::pipeline --lib`
+Run: `cd . && cargo test daemon::behaviors::pipeline --lib`
 Expected: 2 tests pass
 
 **Step 3: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/behaviors/pipeline.rs
 git commit -m "feat(daemon): PipelineAgent behavior — sequential agent chaining"
 ```
@@ -1565,18 +1565,18 @@ pub mod server;
 
 **Step 4: Build to verify compilation**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo build`
+Run: `cd . && cargo build`
 Expected: compiles (may need minor adjustments to API)
 
 **Step 5: Run all tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test --lib 2>&1 | tail -3`
+Run: `cd . && cargo test --lib 2>&1 | tail -3`
 Expected: all tests pass
 
 **Step 6: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/server.rs src/daemon/mod.rs src/kernel/runtime.rs src/kernel/scheduler.rs
 git commit -m "feat(daemon): HTTP server with REST endpoints — health, metrics, processes, spawn, kill, approvals"
 ```
@@ -1799,12 +1799,12 @@ pub mod server;
 
 **Step 4: Build**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo build`
+Run: `cd . && cargo build`
 Expected: compiles
 
 **Step 5: Create a test config file and verify check command**
 
-Create `/Users/dr.noranizaahmad/ios/zeptort/examples/zeptort.toml`:
+Create `examples/zeptort.toml`:
 ```toml
 [daemon]
 bind = "127.0.0.1:9090"
@@ -1818,18 +1818,18 @@ system_prompt = "You are a research assistant."
 auto_start = true
 ```
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo run -- check -c examples/zeptort.toml`
+Run: `cd . && cargo run -- check -c examples/zeptort.toml`
 Expected: "config valid: 1 agents defined"
 
 **Step 6: Run all tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test 2>&1 | grep "test result"`
+Run: `cd . && cargo test 2>&1 | grep "test result"`
 Expected: all test results show 0 failed
 
 **Step 7: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add src/daemon/daemon.rs src/daemon/mod.rs src/main.rs examples/
 git commit -m "feat(daemon): daemon struct with agent spawning, HTTP server, scheduler loop, graceful shutdown"
 ```
@@ -1919,13 +1919,13 @@ async fn test_health_endpoint() {
 
 **Step 2: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test daemon_smoke`
+Run: `cd . && cargo test daemon_smoke`
 Expected: pass
 
 **Step 3: Commit**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 git add tests/daemon_smoke.rs
 git commit -m "test(daemon): smoke tests for config parsing and server setup"
 ```
@@ -1936,11 +1936,11 @@ git commit -m "test(daemon): smoke tests for config parsing and server setup"
 
 **Step 1: Run full test suite**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test 2>&1 | grep "test result"`
+Run: `cd . && cargo test 2>&1 | grep "test result"`
 Expected: all pass, 0 failures
 
 **Step 2: Push**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort && git push
+cd . && git push
 ```

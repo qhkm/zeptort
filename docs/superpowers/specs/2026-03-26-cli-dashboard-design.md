@@ -299,7 +299,7 @@ src/cli/              # NEW directory
 
 ### Binary Entry Point
 
-The existing [src/main.rs](/Users/dr.noranizaahmad/ios/zeptort/src/main.rs) gets extended with clap subcommands. Keep the current `struct Cli { command: Command }` shape; only add `Top` and `Audit` to `enum Command`.
+The existing [src/main.rs](src/main.rs) gets extended with clap subcommands. Keep the current `struct Cli { command: Command }` shape; only add `Top` and `Audit` to `enum Command`.
 
 ```rust
 #[derive(clap::Parser)]

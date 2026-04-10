@@ -39,7 +39,7 @@
 - [ ] **Step 1: Download 4 serde_json source files**
 
 ```bash
-cd /Users/dr.noranizaahmad/ios/zeptort
+cd .
 mkdir -p tests/fixtures/serde_json
 
 # Clone serde_json temporarily to extract files

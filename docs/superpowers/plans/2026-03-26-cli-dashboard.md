@@ -89,7 +89,7 @@ Note: The `verify()` method returns `Result<VerifyReport, String>`. The error st
 
 - [ ] **Step 4: Run all tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test`
+Run: `cd . && cargo test`
 Expected: all pass
 
 - [ ] **Step 5: Commit**
@@ -331,7 +331,7 @@ impl DaemonClient {
 
 - [ ] **Step 5: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test --features cli -- cli::client`
+Run: `cd . && cargo test --features cli -- cli::client`
 Expected: all pass
 
 - [ ] **Step 6: Commit**
@@ -574,7 +574,7 @@ pub fn format_json(
 
 - [ ] **Step 3: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test --features cli -- cli::top`
+Run: `cd . && cargo test --features cli -- cli::top`
 Expected: all pass
 
 - [ ] **Step 4: Commit**
@@ -664,7 +664,7 @@ pub fn format_audit(resp: &VerifyResponse) -> String {
 
 - [ ] **Step 3: Run tests**
 
-Run: `cd /Users/dr.noranizaahmad/ios/zeptort && cargo test --features cli -- cli::audit`
+Run: `cd . && cargo test --features cli -- cli::audit`
 Expected: all pass
 
 - [ ] **Step 4: Commit**

@@ -9,6 +9,7 @@ use crate::core::effect::{
 };
 use crate::durability::artifact_store::ArtifactBackend;
 use crate::effects::anthropic::AnthropicClient;
+#[cfg(feature = "capsule")]
 use crate::effects::capsule;
 use crate::effects::config::ProviderConfig;
 use crate::effects::http_worker::HttpWorker;
@@ -580,21 +581,41 @@ async fn execute_effect_once_configured(
         }
 
         EffectKind::CliExec => {
-            capsule::execute_cli(
-                request.effect_id,
-                &request.input,
-                config.artifact_store.clone(),
-            )
-            .await
+            #[cfg(feature = "capsule")]
+            {
+                capsule::execute_cli(
+                    request.effect_id,
+                    &request.input,
+                    config.artifact_store.clone(),
+                )
+                .await
+            }
+            #[cfg(not(feature = "capsule"))]
+            {
+                EffectResult::failure(
+                    request.effect_id,
+                    "CliExec requires the 'capsule' feature (cargo build --features capsule)",
+                )
+            }
         }
 
         EffectKind::SandboxExec => {
-            capsule::execute_sandbox(
-                request.effect_id,
-                &request.input,
-                config.artifact_store.clone(),
-            )
-            .await
+            #[cfg(feature = "capsule")]
+            {
+                capsule::execute_sandbox(
+                    request.effect_id,
+                    &request.input,
+                    config.artifact_store.clone(),
+                )
+                .await
+            }
+            #[cfg(not(feature = "capsule"))]
+            {
+                EffectResult::failure(
+                    request.effect_id,
+                    "SandboxExec requires the 'capsule' feature (cargo build --features capsule)",
+                )
+            }
         }
 
         EffectKind::ObjectPut => {
@@ -1380,6 +1401,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "capsule")]
     fn test_reactor_sandbox_exec_uses_capsule_backend() {
         let reactor = Reactor::start();
         let pid = Pid::from_raw(1);
@@ -1402,6 +1424,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "capsule")]
     fn test_reactor_cli_exec_uses_capsule_backend() {
         let reactor = Reactor::start();
         let pid = Pid::from_raw(1);
@@ -1423,6 +1446,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "capsule")]
     fn test_reactor_sandbox_exec_persists_artifacts_to_store() {
         use crate::durability::artifact_store::{ArtifactBackend, SqliteArtifactStore};
 

@@ -1760,9 +1760,11 @@ mod tests {
         fn terminate(&mut self, _reason: &Reason) {}
     }
 
+    #[cfg(feature = "capsule")]
     struct SandboxArtifactCaller {
         workspace: std::path::PathBuf,
     }
+    #[cfg(feature = "capsule")]
     impl StepBehavior for SandboxArtifactCaller {
         fn init(&mut self, _cp: Option<Vec<u8>>) -> StepResult {
             StepResult::Continue
@@ -2127,6 +2129,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "capsule")]
     fn test_runtime_metrics_sandbox_persisted_artifacts_count_as_stored() {
         use crate::durability::artifact_store::{ArtifactBackend, SqliteArtifactStore};
 

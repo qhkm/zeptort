@@ -21,13 +21,13 @@ ExecStart=/usr/local/bin/zeptort daemon --config /home/zeptoclaw/zeptort.toml
 # does not call env_clear(), so ZEPTOCLAW_* vars set here are inherited by
 # every external agent spawned under `zeptort run`.
 #
-# The nvidia provider entries work around zeptoclaw's hardcoded model→provider
-# routing table, which sends `minimax-*` model names to an "nvidia" provider
-# regardless of what the user actually configured. See:
-# docs/gap-analysis.md, memory: project_zeptoclaw_config_quirks.
-Environment=ZEPTOCLAW_AGENTS_DEFAULTS_MODEL=minimax-m2.5
-Environment=ZEPTOCLAW_PROVIDERS_NVIDIA_API_KEY=sk-obkqlxCtTzN4oTI5veGYpg
-Environment=ZEPTOCLAW_PROVIDERS_NVIDIA_API_BASE=http://60.51.17.97:9999/v1
+# Set these to match your LLM provider configuration. See zeptoclaw docs
+# for the full list of ZEPTOCLAW_* environment variables.
+#
+# Environment=ZEPTOCLAW_AGENTS_DEFAULTS_MODEL=your-model-name
+# Environment=ZEPTOCLAW_PROVIDERS_OPENAI_API_KEY=sk-your-key-here
+# Environment=ZEPTOCLAW_PROVIDERS_OPENAI_API_BASE=https://api.openai.com/v1
+EnvironmentFile=-/home/zeptoclaw/.env
 
 # Restart policy. On-failure only — if we explicitly stop, stay stopped.
 Restart=on-failure

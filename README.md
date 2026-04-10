@@ -6,7 +6,7 @@
 
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 [![Tests](https://img.shields.io/badge/tests-535%20passing-brightgreen.svg)](#)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
 </div>
 
@@ -189,7 +189,7 @@ zeptort daemon --config /tmp/zeptort-local.toml
 In another terminal, launch `zeptoclaw` under daemon supervision:
 
 ```bash
-zeptort run --name zeptoclaw-agent -- /Users/dr.noranizaahmad/.local/bin/zeptoclaw agent -m "Say hello in one sentence."
+zeptort run --name zeptoclaw-agent -- zeptoclaw agent -m "Say hello in one sentence."
 ```
 
 Check its status and inspect logs:
@@ -355,4 +355,4 @@ ZeptoClaw      — LLM calls, tool use, artifact production
 
 ## License
 
-MIT
+Apache 2.0 — see [LICENSE](LICENSE)
