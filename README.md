@@ -64,27 +64,69 @@ AI agents fail. They hallucinate, loop infinitely, exhaust budgets, crash mid-wo
 
 ## CLI Reference
 
+9 commands. All client commands accept `--addr` and `--token` (or `ZEPTORT_ADDR` / `ZEPTORT_TOKEN` env vars).
+
+### Daemon
+
 ```bash
-zeptort daemon [--config FILE]           # Start the runtime daemon
-zeptort run --name NAME [OPTIONS] -- CMD # Supervise an external process
-zeptort halt NAME                        # Stop a supervised process (terminal, even with --restart always)
-zeptort status [NAME]                    # Inspect process state
-zeptort top [--live] [--json]            # Dashboard (one-shot or live TUI)
-zeptort audit                            # Verify hash-chained journal integrity
-zeptort ping                             # Health check
+zeptort daemon [--config FILE]    # Start the runtime daemon (default: ./zeptort.toml)
+zeptort check [--config FILE]     # Validate config without starting
 ```
 
-### Restart policies
+### Process Supervision
 
 ```bash
-# Restart on any non-zero exit
-zeptort run --name worker --restart on-failure -- ./my-worker.sh
+# Supervise any command — Python, Node, Go, shell scripts, anything
+zeptort run --name NAME [OPTIONS] -- COMMAND [ARGS...]
 
-# Always restart (even clean exit) — good for long-running agents
-zeptort run --name agent --restart always --max-restarts 20 -- python agent.py
+Options:
+  --restart <POLICY>       never | on-failure | always  (default: on-failure)
+  --max-restarts <N>       give up after N restarts      (default: 5)
+  --cwd <DIR>              working directory for the child
 
-# Never restart — one-shot job
-zeptort run --name job --restart never -- ./batch-job.sh
+# Examples
+zeptort run --name researcher --restart always --max-restarts 20 -- python agent.py
+zeptort run --name worker --restart on-failure -- node worker.js --port 3000
+zeptort run --name batch --restart never -- ./run-pipeline.sh
+```
+
+### Inspect & Monitor
+
+```bash
+zeptort status              # List all supervised agents
+zeptort status NAME         # Detail view: state, PID, uptime, restart count, log path
+zeptort top                 # One-shot dashboard (table format)
+zeptort top --live          # Live-updating TUI dashboard (refreshes every 500ms)
+zeptort top --json          # Machine-readable JSON output
+zeptort ping                # Health check — "alive (version=0.1.0, uptime_ms=...)"
+```
+
+### Control
+
+```bash
+zeptort halt NAME           # Graceful stop: SIGTERM → wait grace period → SIGKILL
+                            # Terminal — even with --restart always, the agent stays down
+zeptort kill --all          # SIGKILL every live agent immediately
+```
+
+### Audit
+
+```bash
+zeptort audit               # Verify SHA-256 hash chain: "Hash chain: intact, Entries verified: 73"
+```
+
+### Environment Variables
+
+| Variable | Description | Default |
+|----------|-------------|---------|
+| `ZEPTORT_ADDR` | Daemon address (host:port) | `127.0.0.1:9090` |
+| `ZEPTORT_TOKEN` | Bearer token for auth | none |
+
+```bash
+# Set once, skip --addr/--token on every command
+export ZEPTORT_ADDR=10.0.0.5:9090
+export ZEPTORT_TOKEN=my-secret-token
+zeptort status    # just works
 ```
 
 ### What happens when things go wrong
