@@ -446,13 +446,29 @@ impl StepBehavior for MyAgent {
 
 ---
 
+## Background
+
+ZeptoRT didn't start here. It took three iterations to find the right architecture.
+
+**Attempt 1: Replicate Erlang/BEAM in Rust ([ZeptoBeam](https://github.com/qhkm/zeptobeam))** — We built a full BEAM replica: reduction-counting scheduler, supervision trees, ETS/DETS tables, hot code upgrades, durable mailboxes, MCP integration. 46,000 lines of Rust, 343 tests, built in 5 days. It hit a wall: the sync scheduler can't `await`, so every LLM call required two thread hops and correlation IDs. Reduction counting models CPU — but AI agents don't consume CPU, they consume tokens and dollars.
+
+**Attempt 2: Just make it async** — Rewrote with tokio tasks, `await` directly in handlers. 4x smaller codebase, natural to write. But the runtime went blind — it couldn't see what effects cost, whether policy allowed them, or how to replay them on crash. If an agent crashed after an LLM call, the call re-executed. No journaling, no replay, no budget enforcement.
+
+**Attempt 3: Declare, don't execute (ZeptoRT)** — Agents don't execute effects. They describe them as intents. The runtime journals, budget-checks, policy-checks, dispatches, records, and delivers. On crash, recorded results replay — no re-execution. This is the [Temporal](https://temporal.io/) pattern adapted for AI: deterministic shell + nondeterministic effects, with budget gating and OTP supervision that Temporal doesn't have.
+
+> The right abstraction for AI agents isn't "processes that run code" — it's "processes that declare intent and let the runtime handle the rest."
+
+Read the full story: [docs/BACKGROUND.md](docs/BACKGROUND.md)
+
+---
+
 ## Influences
 
-**[Erlang/OTP](https://www.erlang.org/)** — "Let it crash" philosophy. The BEAM VM runs WhatsApp (2B+ users) and Discord with nine nines of uptime. ZeptoRT brings OTP's supervision trees, process isolation, and fault-tolerance to AI agents. We [built a full BEAM replica first](docs/BACKGROUND.md) (46K lines, 343 tests) and learned where it breaks for LLM workloads.
+**[Erlang/OTP](https://www.erlang.org/)** — "Let it crash." The BEAM VM runs WhatsApp (2B+ users) and Discord with nine nines of uptime. ZeptoRT brings OTP's supervision trees, process isolation, and fault-tolerance to AI agents.
 
-**[Temporal](https://temporal.io/)** — Durable execution pioneer. ZeptoRT uses Temporal's core pattern — deterministic shell + nondeterministic effects — but adds budget gating, content policy, and OTP-style supervision that Temporal doesn't have.
+**[Temporal](https://temporal.io/)** — Durable execution pioneer. ZeptoRT uses Temporal's core pattern but adds budget gating, content policy, and OTP-style supervision.
 
-**[Ray](https://www.ray.io/)** — Budget-aware scheduling and admission control. ZeptoRT adapts Ray's resource model from GPU compute to LLM tokens and API cost.
+**[Ray](https://www.ray.io/)** — Budget-aware scheduling. ZeptoRT adapts Ray's resource model from GPU compute to LLM tokens and API cost.
 
 ---
 
@@ -469,7 +485,7 @@ impl StepBehavior for MyAgent {
 
 - [Runtime Specification](docs/ZEPTOVM-SPEC.md) — 30-section spec
 - [Usage Guide](docs/GUIDE.md) — full walkthrough
-- [Background: How ZeptoRT Came to Be](docs/BACKGROUND.md) — 3 failed attempts, 46K lines of BEAM-in-Rust, and why "declare, don't execute" won
+- [Background](docs/BACKGROUND.md) — the full ZeptoBeam → ZeptoRT journey
 - [Handler Conventions](docs/HANDLER-CONVENTIONS.md) — replay safety guidelines
 - [Gap Analysis](docs/gap-analysis.md) — spec compliance (17/18 done)
 - [Changelog](CHANGELOG.md) — version history
