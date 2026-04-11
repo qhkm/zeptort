@@ -41,9 +41,10 @@
 ## Quick Start
 
 ```bash
-# Install (pick one)
-# macOS (Apple Silicon)
-curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-aarch64-apple-darwin -o zeptort
+# Install pre-built binary (pick your platform)
+curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-aarch64-apple-darwin -o zeptort     # macOS (Apple Silicon)
+curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-x86_64-unknown-linux-gnu -o zeptort  # Linux (x86_64)
+curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-aarch64-unknown-linux-gnu -o zeptort # Linux (ARM64 / Pi)
 chmod +x zeptort && sudo mv zeptort /usr/local/bin/
 
 # or build from source (any platform)
