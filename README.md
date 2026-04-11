@@ -13,7 +13,7 @@
 
 <div align="center">
 
-**Your AI agents crash, lose state, blow budgets, and leave no audit trail. ZeptoRT fixes all four.**
+**Process supervisor and durable runtime for AI agents. Think systemd meets Temporal, purpose-built for LLM workloads. Supervise any agent binary with automatic restart, crash recovery, budget enforcement, and a tamper-evident audit trail.**
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-662%20passing-brightgreen.svg)](#)
@@ -35,8 +35,6 @@
 </p>
 
 ---
-
-ZeptoRT is a **process supervisor and durable runtime for AI agents**. Think systemd meets Temporal, purpose-built for LLM workloads. Supervise any agent binary with automatic restart, crash recovery, budget enforcement, and a tamper-evident audit trail.
 
 **No Rust code required.** Use the CLI to supervise any process — Python scripts, Node agents, Go binaries, anything.
 
