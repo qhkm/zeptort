@@ -1,12 +1,32 @@
 <div align="center">
 
-# ZeptoRT
+```
+ ______          _       _____ _____
+|___  /         | |     |  __ \_   _|
+   / / ___ _ __ | |_ ___| |__) || |
+  / / / _ \ '_ \| __/ _ \  _  / | |
+ / /_|  __/ |_) | || (_) | | \ \ | |
+/_____\___| .__/ \__\___/|_|  \_\___|
+           | |
+           |_|  durable agent runtime
+```
 
 **Your AI agents crash, lose state, blow budgets, and leave no audit trail. ZeptoRT fixes all four.**
 
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![Tests](https://img.shields.io/badge/tests-662%20passing-brightgreen.svg)](#)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
+
+```
+┌──────────────────────────────────────────────────────┐
+│  SUPERVISION    restart · backoff · recovery sweep   │
+│  DURABILITY     journal · snapshots · effect replay  │
+│  BUDGET         token limits · cost caps · per-agent │
+│  AUDIT          SHA-256 hash chain · tamper-evident  │
+│  POLICY         allow · deny · require-approval      │
+│  OBSERVABILITY  live TUI · metrics · web dashboard   │
+└──────────────────────────────────────────────────────┘
+```
 
 </div>
 
@@ -26,26 +46,61 @@ cp target/release/zeptort ~/.local/bin/
 
 # Start the daemon
 zeptort daemon --config zeptort.toml &
-
-# Supervise any agent binary — restarts automatically on crash
-zeptort run --name my-agent --restart always --max-restarts 10 \
-    -- python my_agent.py
-
-# Watch it live
-zeptort top --live
-
-# Kill it — the supervisor brings it back
-kill -9 $(zeptort status my-agent | awk '/PID:/{print $2}')
-zeptort status my-agent    # running again, restart_count: 1
-
-# Check the tamper-evident audit trail
-zeptort audit              # "Hash chain: intact, Entries verified: 42"
-
-# Done
-zeptort halt my-agent
 ```
 
-That's it. Your agent is now supervised with automatic restart, exponential backoff, crash recovery, and a SHA-256 hash-chained audit log.
+```bash
+# Launch a Python agent under supervision
+$ zeptort run --name researcher --restart always --max-restarts 10 -- python agent.py
+  [zeptort] started researcher
+  [zeptort] pid: 4821
+  [zeptort] log: ~/.zeptort/agents/researcher.log
+```
+
+```bash
+# Check what's running
+$ zeptort status
+  Name: researcher
+  State: running
+  PID: 4821
+  Command: python agent.py
+  Restart policy: always (count 0/10)
+  Uptime: 45s
+```
+
+```bash
+# Kill it — the supervisor brings it back
+$ kill -9 4821
+$ zeptort status researcher
+  State: running
+  PID: 4955                        ← new pid
+  Restart policy: always (count 1/10)
+  Uptime: 0s
+```
+
+```bash
+# Verify the tamper-evident audit trail
+$ zeptort audit
+  Hash chain: intact
+  Entries verified: 42
+```
+
+```bash
+# Live dashboard
+$ zeptort top --live
+  zeptort agent runtime                    daemon alive
+  ─────────────────────────────────────────────────────
+  AGENT          PID    STATE     RESTARTS   UPTIME
+  researcher     4955   running   1/10       2m34s
+  worker         5012   running   0/5        1m12s
+  ─────────────────────────────────────────────────────
+  AUDIT: 42 entries / hash chain intact
+```
+
+```bash
+# Done
+$ zeptort halt researcher
+  [zeptort] halt requested for researcher
+```
 
 ---
 
