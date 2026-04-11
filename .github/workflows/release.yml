@@ -29,6 +29,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Create stub crates for optional path deps
+        run: |
+          # zeptocapsule and zeptoshield are optional path deps pointing
+          # to ../zeptocapsule and ../zeptoshield. CI doesn't have those
+          # sibling repos. Create minimal stubs so Cargo can resolve the
+          # manifest — the features aren't enabled so the code is never
+          # compiled.
+          for crate in zeptocapsule zeptoshield; do
+            mkdir -p "../${crate}/src"
+            cat > "../${crate}/Cargo.toml" <<EOF
+          [package]
+          name = "${crate}"
+          version = "0.1.0"
+          edition = "2021"
+          EOF
+            echo "// stub for CI" > "../${crate}/src/lib.rs"
+          done
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
