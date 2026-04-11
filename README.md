@@ -1,6 +1,5 @@
-<div align="center">
-
-```
+<p align="center">
+<pre align="center">
  ______          _       _____ _____
 |___  /         | |     |  __ \_   _|
    / / ___ _ __ | |_ ___| |__) || |
@@ -9,7 +8,10 @@
 /_____\___| .__/ \__\___/|_|  \_\___|
            | |
            |_|  durable agent runtime
-```
+</pre>
+</p>
+
+<div align="center">
 
 **Your AI agents crash, lose state, blow budgets, and leave no audit trail. ZeptoRT fixes all four.**
 
@@ -17,7 +19,10 @@
 [![Tests](https://img.shields.io/badge/tests-662%20passing-brightgreen.svg)](#)
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org/)
 
-```
+</div>
+
+<p align="center">
+<pre align="center">
 ┌──────────────────────────────────────────────────────┐
 │  SUPERVISION    restart · backoff · recovery sweep   │
 │  DURABILITY     journal · snapshots · effect replay  │
@@ -26,9 +31,8 @@
 │  POLICY         allow · deny · require-approval      │
 │  OBSERVABILITY  live TUI · metrics · web dashboard   │
 └──────────────────────────────────────────────────────┘
-```
-
-</div>
+</pre>
+</p>
 
 ---
 
