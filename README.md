@@ -499,3 +499,5 @@ Read the full story: [docs/BACKGROUND.md](docs/BACKGROUND.md)
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE)
+
+For commercial licensing, enterprise support, or managed hosting inquiries: **qaiyyum@aisar.ai**
