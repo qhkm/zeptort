@@ -31,11 +31,6 @@ jobs:
 
       - name: Create stub crates for optional path deps
         run: |
-          # zeptocapsule and zeptoshield are optional path deps pointing
-          # to ../zeptocapsule and ../zeptoshield. CI doesn't have those
-          # sibling repos. Create minimal stubs so Cargo can resolve the
-          # manifest — the features aren't enabled so the code is never
-          # compiled.
           for crate in zeptocapsule zeptoshield; do
             mkdir -p "../${crate}/src"
             cat > "../${crate}/Cargo.toml" <<EOF
@@ -52,7 +47,7 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation tools (aarch64-linux)
+      - name: Install cross-compilation linker (aarch64-linux)
         if: matrix.cross
         run: |
           sudo apt-get update
