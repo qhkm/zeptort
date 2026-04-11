@@ -49,16 +49,28 @@ That's it. Your agent is now supervised with automatic restart, exponential back
 
 ---
 
-## Why ZeptoRT
+## The Problem
 
-AI agents fail. They hallucinate, loop infinitely, exhaust budgets, crash mid-workflow. When they crash after an expensive LLM call, the call re-executes on restart — double cost, possibly different result. Nobody knows what the agent actually did.
+AI agents fail. They hallucinate commands, loop infinitely, exhaust budgets, panic on unexpected inputs. When one agent in a swarm fails, it often takes down the entire workflow. Worse: if a crash happens after an expensive LLM call, the call re-executes on restart — double cost, possibly different result. Nobody knows what the agent actually did.
+
+## The Solution
+
+ZeptoRT treats failure as normal. When an agent crashes:
+
+1. The supervisor detects it within 100ms
+2. The agent restarts with exponential backoff
+3. Recorded LLM results replay from the journal — no re-execution, no double cost
+4. The budget gate prevents runaway spending
+5. Every event is logged in a tamper-evident SHA-256 hash chain
+
+No 3 AM pages. No $500 surprise bills. No "what did the AI do?"
 
 | Problem | ZeptoRT |
 |---|---|
-| Agent crashes, loses all state | **Durable journal** — crash recovery replays recorded results, no re-execution |
-| Runaway LLM calls cost $500 overnight | **Budget gating** — per-process token/cost limits checked before every effect |
+| Agent crashes, loses all state | **Durable journal** — replay recorded results, no re-execution |
+| Runaway LLM calls cost $500 overnight | **Budget gating** — per-process token/cost limits, checked before every effect |
 | No idea what agents did or why | **Hash-chained audit trail** — tamper-evident log of every lifecycle event |
-| One agent crash takes down the whole system | **OTP supervision trees** — OneForOne, OneForAll, RestForOne with exponential backoff |
+| One crash takes down the whole system | **OTP supervision trees** — OneForOne, OneForAll, RestForOne with backoff |
 
 ---
 
@@ -215,34 +227,48 @@ Optional bearer token auth — all endpoints except `/ping` and `/health`.
 ## Architecture
 
 ```
-┌─────────────────────────────────────────────────┐
-│  zeptort daemon                                  │
-│                                                  │
-│  ┌──────────────┐    ┌────────────────────────┐ │
-│  │ External      │    │ Kernel Runtime          │ │
-│  │ Process       │    │                         │ │
-│  │ Supervisor    │    │  Scheduler → Reactor    │ │
-│  │              │    │  Budget → Policy → Journal│ │
-│  │ zeptort run  │    │  Supervision trees       │ │
-│  │ → restart    │    │  Snapshot + Recovery     │ │
-│  │ → backoff    │    │                         │ │
-│  │ → recovery   │    │  StepBehavior processes  │ │
-│  └──────────────┘    └────────────────────────┘ │
-│                                                  │
-│  ┌──────────────────────────────────────────┐   │
-│  │ SQLite: journal + snapshots + registry    │   │
-│  │ SHA-256 hash chain (tamper-evident)       │   │
-│  └──────────────────────────────────────────┘   │
-│                                                  │
-│  ┌──────────────────────────────────────────┐   │
-│  │ HTTP/REST API + MCP JSON-RPC + SSE        │   │
-│  └──────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│                       ZEPTORT DAEMON                             │
+│                                                                  │
+│  ┌─────────────────────────────────────────────────────────┐    │
+│  │              EXTERNAL PROCESS SUPERVISOR                  │    │
+│  │                                                           │    │
+│  │  zeptort run ──→ Supervisor ──→ Agent Process             │    │
+│  │                      │              │                     │    │
+│  │                      │         crash / exit               │    │
+│  │                      │              │                     │    │
+│  │                      ↓              ↓                     │    │
+│  │                  Backoff ────→ Auto-restart                │    │
+│  │               (100ms..30s)     (count: 1/10)              │    │
+│  └─────────────────────────────────────────────────────────┘    │
+│                                                                  │
+│  ┌─────────────────────────────────────────────────────────┐    │
+│  │              KERNEL RUNTIME (Rust library)                │    │
+│  │                                                           │    │
+│  │  StepBehavior ──→ Scheduler ──→ Reactor (async I/O)       │    │
+│  │       │                             │                     │    │
+│  │       │  declare effect             │  dispatch + record  │    │
+│  │       ↓                             ↓                     │    │
+│  │  Budget Gate ──→ Policy ──→ Journal ──→ Snapshot           │    │
+│  │  (tokens/$)      (allow/    (23 entry   (periodic         │    │
+│  │                   deny)      types)      checkpoints)     │    │
+│  └─────────────────────────────────────────────────────────┘    │
+│                                                                  │
+│  ┌─────────────────────────────────────────────────────────┐    │
+│  │  SQLite: journal + snapshots + registry                   │    │
+│  │  SHA-256 hash chain ──→ tamper-evident audit trail         │    │
+│  └─────────────────────────────────────────────────────────┘    │
+│                                                                  │
+│  ┌─────────────────────────────────────────────────────────┐    │
+│  │  HTTP/REST API + MCP JSON-RPC + SSE                       │    │
+│  │  /agents/external  /metrics  /journal/verify  /mcp        │    │
+│  └─────────────────────────────────────────────────────────┘    │
+└─────────────────────────────────────────────────────────────────┘
 ```
 
-Two modes of operation:
-- **External process supervisor** (CLI, no Rust needed) — wraps any binary with restart policies, backoff, and audit logging
-- **Kernel runtime** (Rust library) — full durable execution with declared effects, journaling, and crash recovery
+**Two modes — pick what fits:**
+- **CLI supervisor** (no Rust needed) — `zeptort run` wraps any binary with restart policies, backoff, and audit logging
+- **Rust library** (full control) — durable execution with declared effects, journaling, and crash recovery
 
 ---
 
@@ -339,14 +365,36 @@ impl StepBehavior for MyAgent {
 
 ---
 
-## Design Lineage
+## Status
 
-| Concept | From | How ZeptoRT uses it |
-|---|---|---|
-| Supervision trees | Erlang/OTP | OneForOne, OneForAll, RestForOne with backoff and escalation |
-| Durable execution | Temporal | Journal + snapshot recovery, deterministic shell |
-| Effect as intent | Temporal Activities | Declare side effects, runtime manages execution |
-| Budget-aware scheduling | Ray | Per-process budget gates, admission control |
+662 tests passing. 17 of 18 spec sections implemented. Single-node, production-ready.
+
+| Feature | Status |
+|---------|--------|
+| External process supervision (restart, backoff, recovery) | Done |
+| SQLite journal with 23 entry types | Done |
+| SHA-256 hash-chained audit trail | Done |
+| OTP supervision trees (OneForOne, OneForAll, RestForOne) | Done |
+| Budget gating (token + cost limits per process) | Done |
+| Effect pipeline (16 kinds: LlmCall, Http, DbQuery, ...) | Done |
+| Crash recovery (snapshot + journal replay) | Done |
+| CLI tools (daemon, run, halt, status, top, audit, ping) | Done |
+| HTTP/REST API with bearer auth | Done |
+| MCP JSON-RPC + SSE | Done |
+| Content security scanning (optional `shield` feature) | Done |
+| Live TUI dashboard (`zeptort top --live`) | Done |
+| Web dashboard with chaos-monkey demo | Done |
+| Multi-node clustering | Not yet |
+
+---
+
+## Influences
+
+**[Erlang/OTP](https://www.erlang.org/)** — "Let it crash" philosophy. The BEAM VM runs WhatsApp (2B+ users) and Discord with nine nines of uptime. ZeptoRT brings OTP's supervision trees, process isolation, and fault-tolerance to AI agents. We [built a full BEAM replica first](docs/BACKGROUND.md) (46K lines, 343 tests) and learned where it breaks for LLM workloads.
+
+**[Temporal](https://temporal.io/)** — Durable execution pioneer. ZeptoRT uses Temporal's core pattern — deterministic shell + nondeterministic effects — but adds budget gating, content policy, and OTP-style supervision that Temporal doesn't have.
+
+**[Ray](https://www.ray.io/)** — Budget-aware scheduling and admission control. ZeptoRT adapts Ray's resource model from GPU compute to LLM tokens and API cost.
 
 ---
 
