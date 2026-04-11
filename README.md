@@ -41,13 +41,14 @@
 ## Quick Start
 
 ```bash
-# Build from source
-git clone https://github.com/qhkm/zeptort.git
-cd zeptort && cargo build --release
-cp target/release/zeptort ~/.local/bin/
+# Install (pick one)
+curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-$(uname -m)-linux -o zeptort
+chmod +x zeptort && sudo mv zeptort /usr/local/bin/    # pre-built binary
+
+cargo install --git https://github.com/qhkm/zeptort   # or build from source
 
 # Start the daemon
-zeptort daemon --config zeptort.toml &
+zeptort daemon &
 ```
 
 ```bash
