@@ -42,10 +42,12 @@
 
 ```bash
 # Install (pick one)
-curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-$(uname -m)-linux -o zeptort
-chmod +x zeptort && sudo mv zeptort /usr/local/bin/    # pre-built binary
+# macOS (Apple Silicon)
+curl -fsSL https://github.com/qhkm/zeptort/releases/latest/download/zeptort-aarch64-apple-darwin -o zeptort
+chmod +x zeptort && sudo mv zeptort /usr/local/bin/
 
-cargo install --git https://github.com/qhkm/zeptort   # or build from source
+# or build from source (any platform)
+cargo install --git https://github.com/qhkm/zeptort --features cli
 
 # Start the daemon
 zeptort daemon &
