@@ -1,4 +1,4 @@
-# ZeptoVM Runtime Specification v0.2
+# ZeptoRT Runtime Specification v0.2
 
 > A durable distributed runtime for AI agents where each agent is an isolated supervised process with a mailbox, executed in bounded turns by a BEAM-inspired async-aware scheduler, suspended through explicit journaled effects, recovered through snapshots and logs, and governed by budgets, policy, timers, and cluster placement.
 
@@ -44,7 +44,7 @@
 
 ## 1. Thesis
 
-ZeptoVM is a **durable distributed agent runtime** where:
+ZeptoRT is a **durable distributed agent runtime** where:
 
 - every agent is a **process**
 - every process communicates via **messages**
@@ -55,7 +55,7 @@ ZeptoVM is a **durable distributed agent runtime** where:
 - every process is **budgeted**, **policy-checked**, and **inspectable**
 - every process can be **placed**, **resumed**, and eventually **migrated** across a cluster
 
-ZeptoVM fuses:
+ZeptoRT fuses:
 
 | Inspiration | What we take |
 |-------------|-------------|
@@ -67,7 +67,7 @@ ZeptoVM fuses:
 
 ## 2. Design Goals
 
-ZeptoVM is designed for AI agents that are long-lived, mostly I/O-bound, stateful, failure-prone, partially nondeterministic, expensive to run, sensitive to policy/security/budget, and often composed of sub-agents, tools, and human approvals.
+ZeptoRT is designed for AI agents that are long-lived, mostly I/O-bound, stateful, failure-prone, partially nondeterministic, expensive to run, sensitive to policy/security/budget, and often composed of sub-agents, tools, and human approvals.
 
 The runtime optimizes for:
 
@@ -86,7 +86,7 @@ The runtime optimizes for:
 
 ## 3. Core Primitives
 
-ZeptoVM has 7 first-class runtime primitives:
+ZeptoRT has 7 first-class runtime primitives:
 
 | Primitive | Purpose |
 |-----------|---------|
@@ -739,7 +739,7 @@ When a scheduler queue is empty: drain local completions, check timer wakeups, s
 
 ## 16. Reactor Bridge
 
-ZeptoVM uses a shared async reactor for I/O.
+ZeptoRT uses a shared async reactor for I/O.
 
 ### 16.1 Architecture
 
@@ -919,7 +919,7 @@ Wired into `SchedulerEngine`. On process exit:
 
 ## 20. Budget Model
 
-ZeptoVM is budget-aware by default.
+ZeptoRT is budget-aware by default.
 
 ### 20.1 Current Implementation
 
@@ -956,7 +956,7 @@ BudgetState {
 
 ### 20.3 Budget Reactions (target)
 
-When budget pressure rises, ZeptoVM can: block new effects, downgrade model tier, reduce parallelism, require human approval, pause subtree, escalate to supervisor.
+When budget pressure rises, ZeptoRT can: block new effects, downgrade model tier, reduce parallelism, require human approval, pause subtree, escalate to supervisor.
 
 ---
 
@@ -1116,7 +1116,7 @@ When restoring older processes: either run the old behavior version, or migrate 
 
 ## 27. Strong Invariants
 
-These invariants govern ZeptoVM correctness.
+These invariants govern ZeptoRT correctness.
 
 ### Invariant 1: Turn Atomicity
 A process turn either fully commits or does not happen.
@@ -1146,7 +1146,7 @@ Only the current shard lease owner schedules a process.
 
 ## 28. Module Map
 
-### Current crate layout (`zeptovm/src/`)
+### Current crate layout (`src/`)
 
 ```text
 lib.rs                          # Crate root, re-exports
@@ -1231,7 +1231,7 @@ observability/                  # Phase 5
   audit.rs
 ```
 
-### Integration test files (`zeptovm/tests/`)
+### Integration test files (`tests/`)
 
 ```text
 v0_gate.rs                      # v0 async process tests
@@ -1321,7 +1321,7 @@ Advanced policy engine, human approval UI/gateway, behavior versioning + migrati
 
 ---
 
-## Appendix A: The 7 Laws of ZeptoVM
+## Appendix A: The 7 Laws of ZeptoRT
 
 1. **Every process is isolated.**
 2. **Every step is bounded.**
@@ -1333,7 +1333,7 @@ Advanced policy engine, human approval UI/gateway, behavior versioning + migrati
 
 ---
 
-## Appendix B: What ZeptoVM Is Not
+## Appendix B: What ZeptoRT Is Not
 
 - A general-purpose shared-memory runtime
 - A transparent distributed transaction engine
@@ -1349,8 +1349,8 @@ Heavy compute belongs in worker/effect planes. The runtime's job is **orchestrat
 
 | Layer | Role |
 |-------|------|
-| **ZeptoVM** | Runtime kernel and execution substrate |
-| **ZeptoClaw** | Reasoning and agent behavior layer on top of ZeptoVM |
-| **r8r** | Workflow/product orchestration from ZeptoVM primitives |
+| **ZeptoRT** | Runtime kernel and execution substrate |
+| **ZeptoClaw** | Reasoning and agent behavior layer on top of ZeptoRT |
+| **r8r** | Workflow/product orchestration from ZeptoRT primitives |
 | **SEA-MCP** | Capability and integration surface |
 | **Worker pools** | Execution plane for LLM, browser, sandbox, CLI, human |

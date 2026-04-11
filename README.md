@@ -409,7 +409,7 @@ impl StepBehavior for MyAgent {
 
 ## Docs
 
-- [ZeptoVM Specification](docs/ZEPTOVM-SPEC.md) — 30-section spec
+- [Runtime Specification](docs/ZEPTOVM-SPEC.md) — 30-section spec
 - [Usage Guide](docs/GUIDE.md) — full walkthrough
 - [Background: How ZeptoRT Came to Be](docs/BACKGROUND.md) — 3 failed attempts, 46K lines of BEAM-in-Rust, and why "declare, don't execute" won
 - [Handler Conventions](docs/HANDLER-CONVENTIONS.md) — replay safety guidelines

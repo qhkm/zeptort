@@ -2,7 +2,7 @@
 
 ## Replay Safety
 
-ZeptoVM handlers (`StepBehavior::handle()`) are **intended to be replay-safe**: given the same message and state, they should produce the same intents. The runtime does not enforce this — it is the handler author's responsibility.
+ZeptoRT handlers (`StepBehavior::handle()`) are **intended to be replay-safe**: given the same message and state, they should produce the same intents. The runtime does not enforce this — it is the handler author's responsibility.
 
 ## What handlers SHOULD do
 

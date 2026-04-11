@@ -1,4 +1,4 @@
-//! Phase 1 gate tests for ZeptoVM.
+//! Phase 1 gate tests for ZeptoRT.
 //!
 //! v0: 100 processes, 10k messages, fair scheduling
 //! v1: Effect journaling + dispatch cycle

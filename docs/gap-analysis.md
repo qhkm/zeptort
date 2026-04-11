@@ -1,4 +1,4 @@
-# ZeptoVM SPEC-v03 Gap Analysis
+# ZeptoRT Spec Gap Analysis
 
 **Date:** 2026-04-08
 **Source:** `docs/internal/ZEPTOVM-SPEC-v03-review.md` (Codex design review)
