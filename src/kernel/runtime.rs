@@ -79,6 +79,7 @@ pub struct SchedulerRuntime {
     provider_config: Option<ProviderConfig>,
     budget: BudgetState,
     budget_gate: Option<BudgetGate>,
+    pid_budget_gates: HashMap<Pid, BudgetGate>,
     budget_violations: Vec<BudgetViolation>,
     budget_enabled: bool,
     policy: Option<PolicyEngine>,
@@ -169,6 +170,7 @@ impl SchedulerRuntime {
             provider_config: None,
             budget: BudgetState::default(),
             budget_gate: None,
+            pid_budget_gates: HashMap::new(),
             budget_violations: Vec::new(),
             budget_enabled: false,
             policy: None,
@@ -235,6 +237,7 @@ impl SchedulerRuntime {
             provider_config: None,
             budget: BudgetState::default(),
             budget_gate: None,
+            pid_budget_gates: HashMap::new(),
             budget_violations: Vec::new(),
             budget_enabled: false,
             policy: None,
@@ -310,6 +313,18 @@ impl SchedulerRuntime {
         self.budget_gate = Some(BudgetGate::new(token_limit, cost_limit_microdollars));
         self.budget_enabled = true;
         self
+    }
+
+    /// Enable budget checking for a specific process.
+    pub fn set_pid_budget_gate(
+        &mut self,
+        pid: Pid,
+        token_limit: Option<u64>,
+        cost_limit_microdollars: Option<u64>,
+    ) {
+        self.pid_budget_gates
+            .insert(pid, BudgetGate::new(token_limit, cost_limit_microdollars));
+        self.budget_enabled = true;
     }
 
     /// Attach a policy engine for effect-level access control.
@@ -402,11 +417,8 @@ impl SchedulerRuntime {
                 .shield_field_policy
                 .as_ref()
                 .and_then(|fp| fp.get(effects[i].1.kind.policy_key()));
-            let extracted = extract_scannable_fields(
-                &effects[i].1.kind,
-                &effects[i].1.input,
-                field_policy.map(|v| v.as_ref()),
-            );
+            let extracted =
+                extract_scannable_fields(&effects[i].1.kind, &effects[i].1.input, field_policy);
 
             let mut all_findings = vec![];
             let mut has_block = false;
@@ -593,8 +605,9 @@ impl SchedulerRuntime {
                                 );
                             }
 
-                            // Commit usage to BudgetGate
-                            if let Some(ref gate) = self.budget_gate {
+                            // Commit usage to the process budget gate when
+                            // configured, otherwise to the global gate.
+                            if let Some(gate) = self.budget_gate_for_pid(pid) {
                                 let tokens = completion
                                     .result
                                     .output
@@ -890,12 +903,18 @@ impl SchedulerRuntime {
         total_stepped
     }
 
+    fn budget_gate_for_pid(&self, pid: Pid) -> Option<&BudgetGate> {
+        self.pid_budget_gates
+            .get(&pid)
+            .or(self.budget_gate.as_ref())
+    }
+
     /// Check if an effect should be blocked by budget.
-    fn should_block_effect(&self, req: &EffectRequest) -> bool {
+    fn should_block_effect(&self, pid: Pid, req: &EffectRequest) -> bool {
         match &req.kind {
             EffectKind::LlmCall => {
                 // Use BudgetGate if available (atomic two-phase)
-                if let Some(ref gate) = self.budget_gate {
+                if let Some(gate) = self.budget_gate_for_pid(pid) {
                     let estimated_tokens = 1000;
                     return !gate.precheck(estimated_tokens);
                 }
@@ -951,14 +970,13 @@ impl SchedulerRuntime {
             }
         }
 
-        if self.budget_enabled && self.should_block_effect(&req) {
+        if self.budget_enabled && self.should_block_effect(pid, &req) {
             if matches!(&req.kind, EffectKind::LlmCall) {
-                let limit = self
-                    .budget_gate
-                    .as_ref()
+                let gate = self.budget_gate_for_pid(pid);
+                let limit = gate
                     .and_then(|gate| gate.token_limit())
                     .unwrap_or(self.budget.token_remaining);
-                let tokens_used = if self.budget_gate.is_some() {
+                let tokens_used = if gate.is_some() {
                     limit
                 } else {
                     limit.saturating_add(1)
@@ -1258,6 +1276,12 @@ impl SchedulerRuntime {
             .gauge_set("processes.active", self.engine.process_count() as i64);
 
         Ok(())
+    }
+}
+
+impl Default for SchedulerRuntime {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -2356,6 +2380,24 @@ mod tests {
 
         let violations = rt.take_budget_violations();
         assert_eq!(violations.len(), 0);
+    }
+
+    #[test]
+    fn test_runtime_pid_budget_gate_isolated_per_process() {
+        let mut rt = SchedulerRuntime::new();
+        let blocked_pid = rt.spawn(Box::new(LlmCaller));
+        let allowed_pid = rt.spawn(Box::new(LlmCaller));
+        rt.set_pid_budget_gate(blocked_pid, Some(100), None);
+        rt.set_pid_budget_gate(allowed_pid, Some(2_000), None);
+
+        rt.send(Envelope::text(blocked_pid, "go"));
+        rt.send(Envelope::text(allowed_pid, "go"));
+        rt.tick();
+
+        let violations = rt.take_budget_violations();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].pid, blocked_pid);
+        assert_eq!(rt.metrics().counter("effects.dispatched"), 1);
     }
 
     #[test]

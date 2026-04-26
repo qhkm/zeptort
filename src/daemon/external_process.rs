@@ -24,6 +24,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,7 +108,7 @@ impl ExternalProcessState {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    fn parse_state(s: &str) -> Option<Self> {
         match s {
             "starting" => Some(Self::Starting),
             "running" => Some(Self::Running),
@@ -120,6 +121,14 @@ impl ExternalProcessState {
     /// Whether this state represents a process that may still be alive.
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Starting | Self::Running | Self::Halting)
+    }
+}
+
+impl std::str::FromStr for ExternalProcessState {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_state(s).ok_or_else(|| format!("unknown state '{s}'"))
     }
 }
 
@@ -538,8 +547,9 @@ pub struct SpawnOutcome {
 /// `SchedulerRuntime` type. Tests can implement a no-op or capturing fake
 /// without needing a full runtime. Production wires it to a SharedRuntime
 /// via `RuntimeJournalSink`.
+#[async_trait]
 pub trait ExternalJournalSink: Send + Sync {
-    fn append(
+    async fn append(
         &self,
         pid: crate::pid::Pid,
         entry_type: crate::durability::journal::JournalEntryType,
@@ -563,8 +573,9 @@ pub fn journal_pid_for_name(name: &str) -> crate::pid::Pid {
 /// about journal integration.
 pub struct NullJournalSink;
 
+#[async_trait]
 impl ExternalJournalSink for NullJournalSink {
-    fn append(
+    async fn append(
         &self,
         _pid: crate::pid::Pid,
         _entry_type: crate::durability::journal::JournalEntryType,
@@ -707,11 +718,13 @@ impl ExternalProcessManager {
             "restart_policy": spec.restart_policy.to_string(),
             "max_restarts": spec.max_restarts,
         });
-        self.journal_sink.append(
-            journal_pid_for_name(&spec.name),
-            crate::durability::journal::JournalEntryType::ProcessSpawned,
-            Some(serde_json::to_vec(&spawn_payload).unwrap_or_default()),
-        );
+        self.journal_sink
+            .append(
+                journal_pid_for_name(&spec.name),
+                crate::durability::journal::JournalEntryType::ProcessSpawned,
+                Some(serde_json::to_vec(&spawn_payload).unwrap_or_default()),
+            )
+            .await;
 
         // Spawn the watcher task. The watcher owns the Child and is
         // responsible for waiting on exit, processing halt requests, and
@@ -784,11 +797,13 @@ impl ExternalProcessManager {
             "restarted_at_ms": started_at,
             "reason": "daemon_recovery",
         });
-        self.journal_sink.append(
-            journal_pid_for_name(&spec.name),
-            crate::durability::journal::JournalEntryType::ChildRestarted,
-            Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
-        );
+        self.journal_sink
+            .append(
+                journal_pid_for_name(&spec.name),
+                crate::durability::journal::JournalEntryType::ChildRestarted,
+                Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
+            )
+            .await;
 
         let watcher_ctx = WatcherContext {
             registry: self.registry.clone(),
@@ -870,11 +885,13 @@ impl ExternalProcessManager {
             },
             "requested_at_ms": current_millis(),
         });
-        self.journal_sink.append(
-            journal_pid_for_name(name),
-            crate::durability::journal::JournalEntryType::MessageReceived,
-            Some(serde_json::to_vec(&payload).unwrap_or_default()),
-        );
+        self.journal_sink
+            .append(
+                journal_pid_for_name(name),
+                crate::durability::journal::JournalEntryType::MessageReceived,
+                Some(serde_json::to_vec(&payload).unwrap_or_default()),
+            )
+            .await;
         Ok(true)
     }
 
@@ -967,30 +984,28 @@ async fn run_until_exit(
     grace_ms: u64,
 ) -> (std::io::Result<std::process::ExitStatus>, bool) {
     let pid = child.id();
-    loop {
-        tokio::select! {
-            res = child.wait() => return (res, false),
-            Some(kind) = halt_rx.recv() => {
-                match kind {
-                    HaltKind::Graceful => {
-                        if let Some(pid) = pid {
-                            send_sigterm(pid);
-                        }
-                        let grace = std::time::Duration::from_millis(grace_ms);
-                        tokio::select! {
-                            res = child.wait() => return (res, true),
-                            _ = tokio::time::sleep(grace) => {
-                                let _ = child.start_kill();
-                                let res = child.wait().await;
-                                return (res, true);
-                            }
+    tokio::select! {
+        res = child.wait() => (res, false),
+        Some(kind) = halt_rx.recv() => {
+            match kind {
+                HaltKind::Graceful => {
+                    if let Some(pid) = pid {
+                        send_sigterm(pid);
+                    }
+                    let grace = std::time::Duration::from_millis(grace_ms);
+                    tokio::select! {
+                        res = child.wait() => (res, true),
+                        _ = tokio::time::sleep(grace) => {
+                            let _ = child.start_kill();
+                            let res = child.wait().await;
+                            (res, true)
                         }
                     }
-                    HaltKind::Immediate => {
-                        let _ = child.start_kill();
-                        let res = child.wait().await;
-                        return (res, true);
-                    }
+                }
+                HaltKind::Immediate => {
+                    let _ = child.start_kill();
+                    let res = child.wait().await;
+                    (res, true)
                 }
             }
         }
@@ -1076,11 +1091,13 @@ async fn watch_and_supervise(
             "exited_at_ms": now_ms,
             "restart_count": record_after_exit.as_ref().map(|r| r.restart_count).unwrap_or(0),
         });
-        ctx.journal_sink.append(
-            journal_pid_for_name(&name),
-            crate::durability::journal::JournalEntryType::ProcessExited,
-            Some(serde_json::to_vec(&exit_payload).unwrap_or_default()),
-        );
+        ctx.journal_sink
+            .append(
+                journal_pid_for_name(&name),
+                crate::durability::journal::JournalEntryType::ProcessExited,
+                Some(serde_json::to_vec(&exit_payload).unwrap_or_default()),
+            )
+            .await;
 
         // Decide whether to restart. An operator halt is terminal regardless
         // of the configured restart policy — otherwise `zeptort halt` on an
@@ -1090,8 +1107,7 @@ async fn watch_and_supervise(
         // budget until it eventually exhausts. Caught during live-demo
         // rehearsal on the Pi when the chaos-monkey script's final halt
         // drove restart_count from 4 to 10 before the supervisor gave up.
-        let should_restart =
-            !halted && ctx.spec.restart_policy.should_restart(exit_code);
+        let should_restart = !halted && ctx.spec.restart_policy.should_restart(exit_code);
         let exhausted = record_after_exit
             .as_ref()
             .map(|r| r.restart_exhausted())
@@ -1150,11 +1166,13 @@ async fn watch_and_supervise(
                     "restart_count": updated.restart_count,
                     "restarted_at_ms": started_at,
                 });
-                ctx.journal_sink.append(
-                    journal_pid_for_name(&name),
-                    crate::durability::journal::JournalEntryType::ChildRestarted,
-                    Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
-                );
+                ctx.journal_sink
+                    .append(
+                        journal_pid_for_name(&name),
+                        crate::durability::journal::JournalEntryType::ChildRestarted,
+                        Some(serde_json::to_vec(&restart_payload).unwrap_or_default()),
+                    )
+                    .await;
                 let (new_halt_tx, new_halt_rx) = tokio::sync::mpsc::channel::<HaltKind>(1);
                 {
                     let mut live = ctx.live.lock().await;
@@ -1169,6 +1187,16 @@ async fn watch_and_supervise(
             }
             Err(e) => {
                 tracing::error!(name = %name, error = %e, "restart spawn failed; giving up");
+                if let Ok(Some(mut record)) = ctx.registry.get_by_name(&name) {
+                    record.mark_exited(None, None, current_millis());
+                    if let Err(update_err) = ctx.registry.upsert(&record) {
+                        tracing::warn!(
+                            name = %name,
+                            error = %update_err,
+                            "failed to persist restart-spawn failure"
+                        );
+                    }
+                }
                 let mut live = ctx.live.lock().await;
                 live.remove(&name);
                 return;
@@ -1213,8 +1241,7 @@ fn row_to_record(row: &rusqlite::Row<'_>) -> Result<ExternalProcessRecord, Strin
     let env: HashMap<String, String> =
         serde_json::from_str(&env_json).map_err(|e| format!("decode env: {e}"))?;
     let state_str: String = row.get("state").map_err(|e| format!("state: {e}"))?;
-    let state = ExternalProcessState::from_str(&state_str)
-        .ok_or_else(|| format!("unknown state '{state_str}'"))?;
+    let state = state_str.parse::<ExternalProcessState>()?;
     let policy_str: String = row
         .get("restart_policy")
         .map_err(|e| format!("restart_policy: {e}"))?;
@@ -1342,9 +1369,9 @@ mod tests {
             ExternalProcessState::Halting,
             ExternalProcessState::Exited,
         ] {
-            assert_eq!(ExternalProcessState::from_str(s.as_str()), Some(*s));
+            assert_eq!(s.as_str().parse::<ExternalProcessState>().unwrap(), *s);
         }
-        assert_eq!(ExternalProcessState::from_str("bogus"), None);
+        assert!("bogus".parse::<ExternalProcessState>().is_err());
     }
 
     #[test]
@@ -1569,8 +1596,9 @@ mod tests {
         }
     }
 
+    #[async_trait::async_trait]
     impl ExternalJournalSink for CapturingSink {
-        fn append(
+        async fn append(
             &self,
             _pid: crate::pid::Pid,
             entry_type: crate::durability::journal::JournalEntryType,

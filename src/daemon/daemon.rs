@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -44,7 +45,8 @@ fn derive_external_registry_path(db_path: &str) -> String {
 }
 
 /// Aggregate the minimum budget across all agents that have budget configured.
-/// The BudgetGate is currently global; per-process isolation is a future kernel task.
+/// This remains as a conservative daemon-wide fallback; individual configured
+/// agents also get their own per-process gates when they are spawned.
 fn aggregate_budget(
     agents: &[crate::daemon::config::AgentConfig],
 ) -> Option<(Option<u64>, Option<u64>)> {
@@ -65,40 +67,34 @@ fn aggregate_budget(
     Some((token_limit, cost_limit_microdollars))
 }
 
+fn budget_limits(budget: &crate::daemon::config::BudgetConfig) -> (Option<u64>, Option<u64>) {
+    let cost_limit_microdollars = budget
+        .cost_limit_usd
+        .map(|usd| (usd * 1_000_000.0).round() as u64);
+    (budget.token_limit, cost_limit_microdollars)
+}
+
 /// Bridge from `ExternalProcessManager`'s journal hook to the kernel's
 /// hash-chained journal. Holds a `SharedRuntime` and forwards every
 /// `append` call into `SchedulerRuntime::append_external_journal_entry`.
 ///
-/// Uses `tokio::task::block_in_place` to take the runtime lock from the
-/// trait method (which is sync). This is acceptable because lifecycle
-/// events are infrequent (~1/sec at most under normal operation) and the
-/// alternative would be to make the trait method async, complicating
-/// every call site.
+/// The sink is async so callers can await the journal write before reporting
+/// lifecycle operations as accepted.
 struct RuntimeJournalSink {
     runtime: SharedRuntime,
 }
 
+#[async_trait]
 impl ExternalJournalSink for RuntimeJournalSink {
-    fn append(&self, pid: crate::pid::Pid, entry_type: JournalEntryType, payload: Option<Vec<u8>>) {
-        // Try to use a tokio runtime handle if we're in one. If we are,
-        // block_in_place + block_on the lock acquisition. Otherwise (e.g.
-        // in tests using Tokio's current_thread runtime where block_in_place
-        // is not supported), fall back to spawn-and-detach.
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                let runtime_arc = self.runtime.clone();
-                handle.spawn(async move {
-                    let rt = runtime_arc.lock().await;
-                    if let Err(e) = rt.append_external_journal_entry(pid, entry_type, payload) {
-                        tracing::warn!(error = %e, "external journal append failed");
-                    }
-                });
-            }
-            Err(_) => {
-                tracing::warn!(
-                    "RuntimeJournalSink::append called outside a tokio runtime; dropping entry"
-                );
-            }
+    async fn append(
+        &self,
+        pid: crate::pid::Pid,
+        entry_type: JournalEntryType,
+        payload: Option<Vec<u8>>,
+    ) {
+        let rt = self.runtime.lock().await;
+        if let Err(e) = rt.append_external_journal_entry(pid, entry_type, payload) {
+            tracing::warn!(error = %e, "external journal append failed");
         }
     }
 }
@@ -221,6 +217,12 @@ impl Daemon {
             managed_state
                 .pid_to_name
                 .insert(pid, agent_cfg.name.clone());
+            if let Some(budget) = &agent_cfg.budget {
+                let (token_limit, cost_limit_microdollars) = budget_limits(budget);
+                if token_limit.is_some() || cost_limit_microdollars.is_some() {
+                    rt.set_pid_budget_gate(pid, token_limit, cost_limit_microdollars);
+                }
+            }
             if let Err(e) = rt.engine_mut().register_name(agent_cfg.name.clone(), pid) {
                 warn!(
                   name = %agent_cfg.name,

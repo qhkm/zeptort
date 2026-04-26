@@ -52,8 +52,9 @@ struct CaptureSink {
     events: std::sync::Mutex<Vec<(JournalEntryType, serde_json::Value)>>,
 }
 
+#[async_trait::async_trait]
 impl ExternalJournalSink for CaptureSink {
-    fn append(
+    async fn append(
         &self,
         _pid: zeptort::pid::Pid,
         entry_type: JournalEntryType,
@@ -82,6 +83,9 @@ async fn lifecycle_spawn_to_natural_exit() {
     let spec = make_spec("life-1", "/bin/echo", vec!["natural-exit"]);
     let outcome = manager.spawn(spec).await.unwrap();
     assert!(outcome.pid > 0);
+    let immediate_events: Vec<JournalEntryType> =
+        sink.snapshot().into_iter().map(|(t, _)| t).collect();
+    assert!(immediate_events.contains(&JournalEntryType::ProcessSpawned));
 
     let record = manager
         .wait_until_exited("life-1", Duration::from_secs(5))
@@ -123,6 +127,37 @@ async fn lifecycle_on_failure_restart_until_max() {
         .filter(|(t, _)| *t == JournalEntryType::ChildRestarted)
         .count();
     assert_eq!(restart_events, 2);
+}
+
+#[tokio::test]
+async fn lifecycle_restart_spawn_failure_marks_record_exited() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = make_manager(
+        Arc::new(NullJournalSink),
+        tmp.path().to_path_buf(),
+        ":memory:",
+    );
+    let script = tmp.path().join("self-delete.sh");
+    std::fs::write(&script, "#!/bin/sh\nrm \"$0\"\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&script, permissions).unwrap();
+    }
+
+    let mut spec = make_spec("life-restart-fails", script.to_str().unwrap(), vec![]);
+    spec.restart_policy = ExternalRestartPolicy::OnFailure;
+    spec.max_restarts = 2;
+    manager.spawn(spec).await.unwrap();
+
+    let record = manager
+        .wait_until_exited("life-restart-fails", Duration::from_secs(3))
+        .await
+        .expect("record should remain in registry");
+    assert_eq!(record.state, ExternalProcessState::Exited);
+    assert!(record.exited_at_ms.is_some());
 }
 
 #[tokio::test]

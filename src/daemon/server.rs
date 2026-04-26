@@ -264,14 +264,16 @@ async fn spawn_agent(
         ));
     }
     let agent_cfg = build_agent_config(&body)?;
-    // Note: agent_cfg.budget is stored on the AgentConfig for future per-process
-    // budget isolation (a kernel enhancement). It does NOT retroactively update the
-    // global BudgetGate, which is set once at Daemon::new from the static config.
-    // TODO: apply per-process gate when kernel supports it.
     validate_runtime_dependencies(&agent_cfg, |step| rt.whereis(step).is_some())
         .map_err(|e| ApiError::new("bad_request", e))?;
     let behavior = build_behavior(&agent_cfg).map_err(|e| ApiError::new("bad_request", e))?;
     let pid = rt.spawn(behavior);
+    if let Some(budget) = &agent_cfg.budget {
+        let (token_limit, cost_limit_microdollars) = budget_limits(budget);
+        if token_limit.is_some() || cost_limit_microdollars.is_some() {
+            rt.set_pid_budget_gate(pid, token_limit, cost_limit_microdollars);
+        }
+    }
     rt.engine_mut()
         .register_name(body.name.clone(), pid)
         .map_err(|e| ApiError::new("conflict", e))?;
@@ -523,6 +525,13 @@ fn build_agent_config(body: &SpawnBody) -> Result<AgentConfig, (StatusCode, Json
     })
 }
 
+fn budget_limits(budget: &crate::daemon::config::BudgetConfig) -> (Option<u64>, Option<u64>) {
+    let cost_limit_microdollars = budget
+        .cost_limit_usd
+        .map(|usd| (usd * 1_000_000.0).round() as u64);
+    (budget.token_limit, cost_limit_microdollars)
+}
+
 fn spawn_named_agent(
     rt: &mut SchedulerRuntime,
     managed_state: &mut ManagedAgentState,
@@ -533,6 +542,12 @@ fn spawn_named_agent(
     })?;
     let behavior = build_behavior(agent_cfg)?;
     let pid = rt.spawn(behavior);
+    if let Some(budget) = &agent_cfg.budget {
+        let (token_limit, cost_limit_microdollars) = budget_limits(budget);
+        if token_limit.is_some() || cost_limit_microdollars.is_some() {
+            rt.set_pid_budget_gate(pid, token_limit, cost_limit_microdollars);
+        }
+    }
     rt.engine_mut().register_name(agent_cfg.name.clone(), pid)?;
     managed_state
         .pid_to_name
@@ -1011,13 +1026,14 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["code"], "bad_request");
-        assert!(json["error"].as_str().unwrap().len() > 0);
+        assert!(!json["error"].as_str().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn test_spawn_budget_field_is_accepted_and_stored() {
-        let app = build_router(make_state());
-        let body = r#"{"name":"budgeted","type":"llm","model":"test","budget":{"token_limit":1000,"cost_limit_usd":0.5}}"#;
+        let state = make_state();
+        let app = build_router(state.clone());
+        let body = r#"{"name":"budgeted","type":"llm","model":"test","budget":{"token_limit":100,"cost_limit_usd":0.5}}"#;
         let resp = app
             .oneshot(
                 Request::builder()
@@ -1029,8 +1045,19 @@ mod tests {
             )
             .await
             .unwrap();
-        // Budget field is accepted — spawn succeeds. Gate is managed at daemon startup, not per-spawn.
         assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pid = Pid::from_raw(json["pid"].as_u64().unwrap());
+
+        let mut rt = state.runtime.lock().await;
+        rt.send(Envelope::text(pid, "go"));
+        rt.tick();
+        let violations = rt.take_budget_violations();
+        assert_eq!(violations.len(), 1);
+        assert_eq!(violations[0].pid, pid);
     }
 
     #[tokio::test]
@@ -1099,16 +1126,15 @@ auto_start = true
         let mut temp = NamedTempFile::new().unwrap();
         write!(
             temp,
-            "{}",
-            r#"[daemon]
-bind = "127.0.0.1:0"
+            "[daemon]
+bind = \"127.0.0.1:0\"
 
 [[agents]]
-name = "alpha"
-type = "llm"
-model = "test-model"
+name = \"alpha\"
+type = \"llm\"
+model = \"test-model\"
 auto_start = true
-"#
+"
         )
         .unwrap();
 
