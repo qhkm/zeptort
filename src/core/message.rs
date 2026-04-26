@@ -11,6 +11,12 @@ static NEXT_MSG_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MsgId(u64);
 
+impl Default for MsgId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MsgId {
     pub fn new() -> Self {
         Self(NEXT_MSG_ID.fetch_add(1, Ordering::Relaxed))
@@ -28,17 +34,12 @@ pub enum MessageClass {
 }
 
 /// Priority for scheduling and mailbox ordering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Priority {
     Low = 0,
+    #[default]
     Normal = 1,
     High = 2,
-}
-
-impl Default for Priority {
-    fn default() -> Self {
-        Priority::Normal
-    }
 }
 
 /// The payload carried inside a message.

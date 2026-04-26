@@ -4,6 +4,8 @@ use sha2::{Digest, Sha256};
 
 use crate::pid::Pid;
 
+type JournalBackfillRow = (i64, i64, String, Option<Vec<u8>>, String);
+
 /// Types of journal entries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum JournalEntryType {
@@ -133,7 +135,7 @@ const ZERO_HASH: [u8; 32] = [0u8; 32];
 pub fn compute_hash(prev_hash: Option<&[u8]>, entry: &JournalEntry, created_at: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(prev_hash.unwrap_or(&ZERO_HASH));
-    hasher.update(&entry.pid.raw().to_le_bytes());
+    hasher.update(entry.pid.raw().to_le_bytes());
     hasher.update(entry.entry_type.as_str().as_bytes());
     hasher.update(created_at.as_bytes());
     if let Some(ref payload) = entry.payload {
@@ -417,7 +419,7 @@ impl Journal {
         let mut read_stmt = self
             .conn
             .prepare("SELECT id, pid, entry_type, payload, created_at FROM journal ORDER BY id")?;
-        let rows: Vec<(i64, i64, String, Option<Vec<u8>>, String)> = read_stmt
+        let rows: Vec<JournalBackfillRow> = read_stmt
             .query_map([], |row| {
                 Ok((
                     row.get(0)?,

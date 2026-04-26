@@ -76,7 +76,7 @@ impl ProviderClient for AnthropicClient {
 
         let response = match self
             .client
-            .post(&self.endpoint())
+            .post(self.endpoint())
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json")
@@ -172,7 +172,7 @@ impl ProviderClient for AnthropicClient {
 
         let response = self
             .client
-            .post(&self.endpoint())
+            .post(self.endpoint())
             .header("x-api-key", &self.api_key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .header("content-type", "application/json")
@@ -224,11 +224,9 @@ impl ProviderClient for AnthropicClient {
                 let line = line.to_string();
                 leftover = leftover[newline_pos + 1..].to_string();
 
-                if line.starts_with("event: ") {
-                    current_event = line["event: ".len()..].to_string();
-                } else if line.starts_with("data: ") {
-                    let data = &line["data: ".len()..];
-
+                if let Some(event) = line.strip_prefix("event: ") {
+                    current_event = event.to_string();
+                } else if let Some(data) = line.strip_prefix("data: ") {
                     if current_event == "content_block_delta" {
                         if let Ok(parsed) = serde_json::from_str::<Value>(data) {
                             if let Some(delta_text) = parsed

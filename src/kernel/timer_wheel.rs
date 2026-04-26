@@ -9,6 +9,12 @@ pub struct TimerWheel {
     by_id: std::collections::HashMap<TimerId, u64>,
 }
 
+impl Default for TimerWheel {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TimerWheel {
     pub fn new() -> Self {
         Self {

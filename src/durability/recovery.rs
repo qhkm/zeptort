@@ -55,9 +55,8 @@ pub fn decode_checkpoint(data: &[u8]) -> Option<(u64, &[u8])> {
 ///
 /// Steps:
 /// 1. Load checkpoint from store (if exists)
-/// 2. Extract last_acked_wal_seq from checkpoint metadata
-///    (first 8 bytes are the last_acked_wal_seq as big-endian u64,
-///     remaining bytes are the actual state data)
+/// 2. Extract last_acked_wal_seq from checkpoint metadata. The first 8 bytes
+///    are the last_acked_wal_seq as big-endian u64; remaining bytes are state.
 /// 3. Replay WAL entries where wal_seq > last_acked_wal_seq AND recipient = pid
 /// 4. Deduplicate by message_id (keep first occurrence by wal_seq order)
 /// 5. Return RecoveryPlan with metrics

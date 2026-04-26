@@ -9,6 +9,12 @@ pub struct RunQueue {
     local: Worker<Pid>,
 }
 
+impl Default for RunQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RunQueue {
     pub fn new() -> Self {
         Self {
@@ -51,6 +57,12 @@ impl RunQueue {
 /// Global injector queue for distributing new processes to schedulers.
 pub struct GlobalQueue {
     injector: Injector<Pid>,
+}
+
+impl Default for GlobalQueue {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GlobalQueue {

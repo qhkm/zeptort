@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
-use serde::{Deserialize, Serialize};
 
 pub type MetricsResponse = HashMap<String, i64>;
 
@@ -175,22 +175,26 @@ impl DaemonClient {
 
     pub fn processes(&self) -> Result<Vec<ProcessInfo>, ClientError> {
         let resp = self.get("/processes")?;
-        resp.json().map_err(|e| ClientError::ParseError(e.to_string()))
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
     }
 
     pub fn metrics(&self) -> Result<MetricsResponse, ClientError> {
         let resp = self.get("/metrics")?;
-        resp.json().map_err(|e| ClientError::ParseError(e.to_string()))
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
     }
 
     pub fn journal_verify(&self) -> Result<VerifyResponse, ClientError> {
         let resp = self.get("/journal/verify")?;
-        resp.json().map_err(|e| ClientError::ParseError(e.to_string()))
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
     }
 
     pub fn approvals(&self) -> Result<Vec<ApprovalInfo>, ClientError> {
         let resp = self.get("/approvals")?;
-        resp.json().map_err(|e| ClientError::ParseError(e.to_string()))
+        resp.json()
+            .map_err(|e| ClientError::ParseError(e.to_string()))
     }
 
     fn post_json<B: Serialize, R: for<'de> Deserialize<'de>>(
@@ -328,10 +332,7 @@ mod tests {
 
     #[test]
     fn test_client_error_display_timeout() {
-        assert_eq!(
-            format!("{}", ClientError::Timeout),
-            "request timed out"
-        );
+        assert_eq!(format!("{}", ClientError::Timeout), "request timed out");
     }
 
     #[test]
@@ -405,7 +406,8 @@ mod tests {
 
     #[test]
     fn test_verify_response_deserialize_full() {
-        let json = r#"{"entries_checked": 100, "chain_intact": true, "error": null, "message": "ok"}"#;
+        let json =
+            r#"{"entries_checked": 100, "chain_intact": true, "error": null, "message": "ok"}"#;
         let resp: VerifyResponse = serde_json::from_str(json).unwrap();
         assert_eq!(resp.entries_checked, 100);
         assert!(resp.chain_intact);
@@ -425,7 +427,8 @@ mod tests {
 
     #[test]
     fn test_approval_info_deserialize() {
-        let json = r#"{"effect_id": "eff-001", "pid": 5, "kind": "http", "description": "send email"}"#;
+        let json =
+            r#"{"effect_id": "eff-001", "pid": 5, "kind": "http", "description": "send email"}"#;
         let info: ApprovalInfo = serde_json::from_str(json).unwrap();
         assert_eq!(info.effect_id, "eff-001");
         assert_eq!(info.pid, 5);

@@ -34,6 +34,12 @@ pub struct AnalysisCoordinator {
     pub(crate) patterns: String,
 }
 
+impl Default for AnalysisCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AnalysisCoordinator {
     pub fn new() -> Self {
         Self {

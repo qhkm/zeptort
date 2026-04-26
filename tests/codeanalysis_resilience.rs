@@ -111,15 +111,15 @@ fn test_analyzer_crash_partial_report() {
     rt.tick(); // analyzers process their file messages and suspend
 
     // Verify analyzers 1-3 are waiting for LLM effects.
-    for i in 0..3 {
+    for (i, analyzer_pid) in analyzers.iter().enumerate().take(3) {
         assert!(
             matches!(
-                rt.process_state(analyzers[i]),
+                rt.process_state(*analyzer_pid),
                 Some(ProcessRuntimeState::WaitingEffect(_))
             ),
             "analyzer {} should be in WaitingEffect, got {:?}",
             i,
-            rt.process_state(analyzers[i])
+            rt.process_state(*analyzer_pid)
         );
     }
 

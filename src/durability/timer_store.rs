@@ -74,7 +74,7 @@ impl TimerStore {
              FROM timers WHERE owner_pid = ?1",
         )?;
         let specs = stmt
-            .query_map(params![pid.raw() as i64], |row| Self::row_to_spec(row))?
+            .query_map(params![pid.raw() as i64], Self::row_to_spec)?
             .collect::<SqlResult<Vec<_>>>()?;
         Ok(specs)
     }
@@ -85,7 +85,7 @@ impl TimerStore {
              FROM timers ORDER BY deadline_ms",
         )?;
         let specs = stmt
-            .query_map([], |row| Self::row_to_spec(row))?
+            .query_map([], Self::row_to_spec)?
             .collect::<SqlResult<Vec<_>>>()?;
         Ok(specs)
     }

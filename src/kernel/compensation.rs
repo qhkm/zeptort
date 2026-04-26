@@ -17,6 +17,12 @@ pub struct CompensationLog {
     pending: HashMap<Pid, Vec<CompensationEntry>>,
 }
 
+impl Default for CompensationLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl CompensationLog {
     pub fn new() -> Self {
         Self {

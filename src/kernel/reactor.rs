@@ -751,13 +751,13 @@ async fn execute_effect_once_configured(
                 let timeout_tx = completion_tx.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(timeout).await;
-                    if timeout_store.is_pending(effect_id_raw) {
-                        if let Some(_) = timeout_store.resolve(effect_id_raw) {
-                            let _ = timeout_tx.send(ReactorMessage::Completion(EffectCompletion {
-                                pid,
-                                result: EffectResult::failure(effect_id, "approval timed out"),
-                            }));
-                        }
+                    if timeout_store.is_pending(effect_id_raw)
+                        && timeout_store.resolve(effect_id_raw).is_some()
+                    {
+                        let _ = timeout_tx.send(ReactorMessage::Completion(EffectCompletion {
+                            pid,
+                            result: EffectResult::failure(effect_id, "approval timed out"),
+                        }));
                     }
                 });
 
@@ -803,11 +803,10 @@ mod tests {
         // Wait for result — skip StateChanged messages
         let mut result = None;
         for _ in 0..100 {
-            if let Some(msg) = reactor.try_recv() {
-                if let ReactorMessage::Completion(completion) = msg {
-                    result = Some(completion);
-                    break;
-                }
+            if let Some(ReactorMessage::Completion(completion)) = reactor.try_recv() {
+                result = Some(completion);
+                break;
+            } else {
                 // StateChanged messages are expected, skip
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -866,11 +865,9 @@ mod tests {
         let start = std::time::Instant::now();
         let mut result = None;
         for _ in 0..100 {
-            if let Some(msg) = reactor.try_recv() {
-                if let ReactorMessage::Completion(completion) = msg {
-                    result = Some(completion);
-                    break;
-                }
+            if let Some(ReactorMessage::Completion(completion)) = reactor.try_recv() {
+                result = Some(completion);
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -964,10 +961,9 @@ mod tests {
     /// arrives, up to ~2 seconds.
     fn poll_for_completion(reactor: &Reactor) -> Option<EffectCompletion> {
         for _ in 0..200 {
-            if let Some(msg) = reactor.try_recv() {
-                if let ReactorMessage::Completion(c) = msg {
-                    return Some(c);
-                }
+            if let Some(ReactorMessage::Completion(c)) = reactor.try_recv() {
+                return Some(c);
+            } else {
                 // skip StateChanged
             }
             std::thread::sleep(Duration::from_millis(10));

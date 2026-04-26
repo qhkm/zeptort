@@ -5,6 +5,12 @@ pub struct HttpWorker {
     client: Client,
 }
 
+impl Default for HttpWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl HttpWorker {
     pub fn new() -> Self {
         Self {

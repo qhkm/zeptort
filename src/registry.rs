@@ -16,6 +16,12 @@ pub struct ProcessRegistry {
     links: RwLock<LinkTable>,
 }
 
+impl Default for ProcessRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProcessRegistry {
     pub fn new() -> Self {
         Self {

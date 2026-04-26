@@ -89,6 +89,12 @@ pub struct TriageCoordinator {
     pub(crate) state: TriageState,
 }
 
+impl Default for TriageCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TriageCoordinator {
     pub fn new() -> Self {
         Self {

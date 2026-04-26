@@ -43,6 +43,12 @@ pub struct AdmissionController<T> {
     promotion_threshold: Duration,
 }
 
+impl<T> Default for AdmissionController<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> AdmissionController<T> {
     pub fn new() -> Self {
         Self {

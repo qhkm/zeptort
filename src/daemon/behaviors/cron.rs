@@ -98,16 +98,16 @@ impl CronAgent {
                   ],
                 }),
             ))
-        } else if let Some(url) = &self.url {
-            Some(EffectRequest::new(
-                EffectKind::Http,
-                serde_json::json!({
-                  "method": "GET",
-                  "url": url,
-                }),
-            ))
         } else {
-            None
+            self.url.as_ref().map(|url| {
+                EffectRequest::new(
+                    EffectKind::Http,
+                    serde_json::json!({
+                      "method": "GET",
+                      "url": url,
+                    }),
+                )
+            })
         }
     }
 

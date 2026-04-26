@@ -24,6 +24,12 @@ pub struct ApprovalStore {
     inner: Arc<Mutex<HashMap<u64, PendingApproval>>>,
 }
 
+impl Default for ApprovalStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ApprovalStore {
     pub fn new() -> Self {
         Self {

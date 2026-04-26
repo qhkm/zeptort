@@ -9,6 +9,12 @@ static NEXT_EFFECT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EffectId(u64);
 
+impl Default for EffectId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EffectId {
     pub fn new() -> Self {
         Self(NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed))

@@ -67,6 +67,12 @@ fn scan_lane_for_tag(
     }
 }
 
+impl Default for MultiLaneMailbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MultiLaneMailbox {
     pub fn new() -> Self {
         Self {

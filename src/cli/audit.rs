@@ -21,9 +21,15 @@ pub fn format_audit(resp: &VerifyResponse) -> String {
         return format!("{msg}\n");
     }
     if resp.chain_intact {
-        format!("Hash chain: intact\nEntries verified: {}\n", resp.entries_checked)
+        format!(
+            "Hash chain: intact\nEntries verified: {}\n",
+            resp.entries_checked
+        )
     } else {
-        format!("Hash chain: BROKEN\n{}\n", resp.error.as_deref().unwrap_or("unknown error"))
+        format!(
+            "Hash chain: BROKEN\n{}\n",
+            resp.error.as_deref().unwrap_or("unknown error")
+        )
     }
 }
 
@@ -34,7 +40,12 @@ mod tests {
 
     #[test]
     fn test_format_intact() {
-        let resp = VerifyResponse { entries_checked: 512, chain_intact: true, error: None, message: None };
+        let resp = VerifyResponse {
+            entries_checked: 512,
+            chain_intact: true,
+            error: None,
+            message: None,
+        };
         let out = format_audit(&resp);
         assert!(out.contains("intact"));
         assert!(out.contains("512"));
@@ -43,7 +54,8 @@ mod tests {
     #[test]
     fn test_format_broken() {
         let resp = VerifyResponse {
-            entries_checked: 346, chain_intact: false,
+            entries_checked: 346,
+            chain_intact: false,
             error: Some("chain broken at entry 347".into()),
             message: None,
         };
@@ -55,7 +67,8 @@ mod tests {
     #[test]
     fn test_format_durability_disabled() {
         let resp = VerifyResponse {
-            entries_checked: 0, chain_intact: true,
+            entries_checked: 0,
+            chain_intact: true,
             error: None,
             message: Some("durability is not enabled; verification skipped".into()),
         };

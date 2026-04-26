@@ -35,15 +35,15 @@ pub fn run(addr: &str, token: Option<String>, json: bool, live: bool) {
 
     let verify = client.journal_verify();
 
-    let approvals = match client.approvals() {
-        Ok(a) => a,
-        Err(_) => vec![],
-    };
+    let approvals = client.approvals().unwrap_or_default();
 
     if json {
         println!("{}", format_json(&processes, &metrics, &verify, &approvals));
     } else {
-        print!("{}", format_dashboard(&processes, &metrics, &verify, &approvals));
+        print!(
+            "{}",
+            format_dashboard(&processes, &metrics, &verify, &approvals)
+        );
     }
 }
 
@@ -68,10 +68,7 @@ pub fn format_dashboard(
     out.push_str("  PID   NAME                 STATE\n");
     for p in processes {
         let name = p.name.as_deref().unwrap_or("-");
-        out.push_str(&format!(
-            "  {:<6}{:<21}{}\n",
-            p.pid, name, p.state
-        ));
+        out.push_str(&format!("  {:<6}{:<21}{}\n", p.pid, name, p.state));
     }
     out.push('\n');
 
@@ -101,10 +98,7 @@ pub fn format_dashboard(
                     v.entries_checked
                 ));
             } else {
-                let err_msg = v
-                    .error
-                    .as_deref()
-                    .unwrap_or("unknown verification failure");
+                let err_msg = v.error.as_deref().unwrap_or("unknown verification failure");
                 out.push_str(&format!("  Hash chain: BROKEN ({err_msg})\n"));
             }
         }
@@ -184,7 +178,10 @@ pub fn format_json(
                 "turns_committed".into(),
                 serde_json::json!(metric(metrics, "turns.committed")),
             );
-            d.insert("entries_checked".into(), serde_json::json!(v.entries_checked));
+            d.insert(
+                "entries_checked".into(),
+                serde_json::json!(v.entries_checked),
+            );
             d.insert("chain_intact".into(), serde_json::json!(v.chain_intact));
             if let Some(ref err) = v.error {
                 d.insert("error".into(), serde_json::json!(err));
@@ -234,14 +231,13 @@ pub fn format_json(
         }),
     );
 
-    serde_json::to_string_pretty(&serde_json::Value::Object(root))
-        .unwrap_or_else(|_| "{}".into())
+    serde_json::to_string_pretty(&serde_json::Value::Object(root)).unwrap_or_else(|_| "{}".into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::client::*;
+
     use std::collections::HashMap;
 
     fn mock_processes() -> Vec<ProcessInfo> {
@@ -383,7 +379,12 @@ mod tests {
             kind: "http".into(),
             description: Some("send email".into()),
         }];
-        let out = format_dashboard(&mock_processes(), &mock_metrics(), &mock_verify_ok(), &approvals);
+        let out = format_dashboard(
+            &mock_processes(),
+            &mock_metrics(),
+            &mock_verify_ok(),
+            &approvals,
+        );
         assert!(out.contains("APPROVALS"));
         assert!(out.contains("Pending: 1"));
     }
@@ -432,7 +433,12 @@ mod tests {
             kind: "llm".into(),
             description: None,
         }];
-        let json_str = format_json(&mock_processes(), &mock_metrics(), &mock_verify_ok(), &approvals);
+        let json_str = format_json(
+            &mock_processes(),
+            &mock_metrics(),
+            &mock_verify_ok(),
+            &approvals,
+        );
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
         assert_eq!(parsed["approvals"]["pending"][0]["effect_id"], "eff-001");
         assert_eq!(parsed["approvals"]["pending"][0]["pid"], 3);

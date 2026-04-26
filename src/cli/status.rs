@@ -44,7 +44,7 @@ pub fn format_summary_table(items: &[ExternalAgentSummary]) -> String {
         let restarts = format!("{}/{}", item.restart_count, item.max_restarts);
         let exit = match (item.exit_code, item.signal) {
             (Some(code), _) => code.to_string(),
-            (None, Some(sig)) if sig == -1 => "recovered".into(),
+            (None, Some(-1)) => "recovered".into(),
             (None, Some(sig)) => format!("sig {sig}"),
             (None, None) => "-".into(),
         };

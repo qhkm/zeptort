@@ -520,7 +520,7 @@ mod tests {
 
         // Should have at least the TurnStarted entry
         let entries = executor.journal().replay(pid, 0).unwrap();
-        assert!(entries.len() >= 1);
+        assert!(!entries.is_empty());
     }
 
     #[test]
@@ -774,7 +774,7 @@ mod tests {
         executor.commit(&turn).unwrap();
 
         let entries = executor.replay_journal(pid, 0).unwrap();
-        assert!(entries.len() >= 1);
+        assert!(!entries.is_empty());
     }
 
     #[test]
@@ -796,7 +796,7 @@ mod tests {
         // Journal entry present via shared conn
         let entries = executor.replay_journal(pid, 0).unwrap();
         assert!(
-            entries.len() >= 1,
+            !entries.is_empty(),
             "expected journal entries, got {}",
             entries.len()
         );

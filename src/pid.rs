@@ -8,6 +8,12 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Pid(u64);
 
+impl Default for Pid {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Pid {
     pub fn new() -> Self {
         Self(NEXT_PID.fetch_add(1, Ordering::Relaxed))

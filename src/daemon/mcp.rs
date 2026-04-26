@@ -228,7 +228,7 @@ fn initial_sse_events(session_id: &str, seq: &AtomicU64) -> Vec<Event> {
         Event::default()
             .id(next_event_id(seq).to_string())
             .event("session")
-            .data(session_id.to_string()),
+            .data(session_id),
         Event::default()
             .id(next_event_id(seq).to_string())
             .event("session_meta")

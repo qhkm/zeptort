@@ -54,6 +54,12 @@ pub struct SchedulerEngine {
     pending_expired_count: usize,
 }
 
+impl Default for SchedulerEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SchedulerEngine {
     pub fn new() -> Self {
         Self {

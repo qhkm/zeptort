@@ -8,6 +8,12 @@ pub struct Metrics {
     gauges: HashMap<&'static str, AtomicI64>,
 }
 
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Metrics {
     pub fn new() -> Self {
         let mut counters = HashMap::new();

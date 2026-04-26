@@ -289,7 +289,7 @@ async fn test_spawn_and_kill() {
     let app = build_router(state.clone());
     let req = Request::builder()
         .method("POST")
-        .uri(&format!("/kill/{pid}"))
+        .uri(format!("/kill/{pid}"))
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();
@@ -304,7 +304,7 @@ async fn test_spawn_and_kill() {
     // After kill + tick, the process should be in Done state
     let app = build_router(state.clone());
     let req = Request::builder()
-        .uri(&format!("/processes/{pid}"))
+        .uri(format!("/processes/{pid}"))
         .body(Body::empty())
         .unwrap();
     let resp = app.oneshot(req).await.unwrap();

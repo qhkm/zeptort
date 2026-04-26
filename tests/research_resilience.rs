@@ -78,16 +78,6 @@ fn deliver_decomposition(rt: &mut SchedulerRuntime, coord: Pid) {
     }
 }
 
-/// Deliver a mock LLM result to a process in WaitingEffect state.
-fn deliver_worker_result(rt: &mut SchedulerRuntime, pid: Pid, content: &str) {
-    if let Some(ProcessRuntimeState::WaitingEffect(eid)) = rt.process_state(pid) {
-        rt.deliver_effect_result(EffectResult::success(
-            EffectId::from_raw(eid),
-            serde_json::json!({"content": content}),
-        ));
-    }
-}
-
 // ────────────────────────────────────────────
 // Test 1: Worker crash — coordinator continues with remaining results
 //

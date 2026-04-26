@@ -9,6 +9,12 @@ static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct TimerId(u64);
 
+impl Default for TimerId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TimerId {
     pub fn new() -> Self {
         Self(NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed))

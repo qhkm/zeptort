@@ -11,6 +11,12 @@ static NEXT_MONITOR_REF: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MonitorRef(u64);
 
+impl Default for MonitorRef {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl MonitorRef {
     pub fn new() -> Self {
         Self(NEXT_MONITOR_REF.fetch_add(1, Ordering::Relaxed))
@@ -22,6 +28,12 @@ pub struct LinkTable {
     links: HashMap<Pid, HashSet<Pid>>,
     monitors: HashMap<Pid, Vec<(MonitorRef, Pid)>>,
     monitor_index: HashMap<MonitorRef, (Pid, Pid)>,
+}
+
+impl Default for LinkTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinkTable {

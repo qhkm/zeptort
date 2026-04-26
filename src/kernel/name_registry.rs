@@ -11,6 +11,12 @@ pub struct NameRegistry {
     pid_names: HashMap<Pid, String>,
 }
 
+impl Default for NameRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NameRegistry {
     pub fn new() -> Self {
         Self {
